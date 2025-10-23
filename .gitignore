@@ -1,0 +1,8 @@
+*.lock
+*.glb
+*.navmesh
+*.pyc
+*.gz
+*.log
+__pycache__/
+data/
