@@ -66,7 +66,8 @@ def randomize_agent_after_reset(
     env,
     agent_index: int = 1,
     anchor_agent_index: int = 0,
-    min_geodesic: float = 7.0,
+    min_geodesic: float = 10.0,
+    min_euclidean: float = 7.0,
     same_floor_eps: float = 0.35,
     max_tries: int = 100,
     episode_seed: Optional[int] = None,
@@ -95,6 +96,16 @@ def randomize_agent_after_reset(
             return pf.get_random_navigable_point()
         return sim.sample_navigable_point()
 
+    def far_from_all_agents(p: np.ndarray) -> bool:
+        # Ensure at least min_euclidean distance from every other agent
+        for i in range(num_agents):
+            if i == agent_index:
+                continue
+            pos_i = np.asarray(sim.get_agent_state(i).position, dtype=np.float32)
+            if float(np.linalg.norm(p - pos_i)) < float(min_euclidean):
+                return False
+        return True
+
     best_p, best_d = None, -1.0
 
     for _ in range(max_tries):
@@ -103,6 +114,8 @@ def randomize_agent_after_reset(
         if abs(float(p[1]) - y_anchor) > same_floor_eps:
             continue
         if hasattr(pf, "is_navigable") and not pf.is_navigable(p):
+            continue
+        if not far_from_all_agents(p):
             continue
 
         spath.requested_end = p
