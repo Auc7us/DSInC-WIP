@@ -66,7 +66,7 @@ def randomize_agent_after_reset(
     env,
     agent_index: int = 1,
     anchor_agent_index: int = 0,
-    min_geodesic: float = 10.0,
+    min_geodesic: float = 15.0,
     min_euclidean: float = 7.0,
     same_floor_eps: float = 0.35,
     max_tries: int = 100,
