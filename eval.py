@@ -119,6 +119,10 @@ from habitat.sims.habitat_simulator.actions import (
     HabitatSimActions,
     HabitatSimV1ActionSpaceConfiguration,
 )
+import quaternion
+from habitat_sim.utils.common import quat_from_angle_axis, quat_from_two_vectors
+from habitat_sim.geo import FRONT
+
 
 from envs.habitat.multi_agent_env_vlm import Multi_Agent_Env
 from arguments import get_args
@@ -262,15 +266,24 @@ def prepare_policy_obs(
     denom = max(args.max_depth - args.min_depth, 1e-6)
     depth_norm = (depth_np - args.min_depth) / denom
     depth_norm = np.clip(depth_norm, 0.0, 1.0)
-    depth_norm[depth_norm == 0] = 1.0
+    if np.isnan(depth_norm).any():
+        depth_norm = np.nan_to_num(depth_norm, nan=1.0)
+    if np.all(depth_norm == 0):
+        depth_norm = np.zeros_like(depth_norm, dtype=np.float32)
 
     gps = raw_obs.get("gps")
     if gps is None:
         raise KeyError("GPS sensor missing from observation.")
     gps_np = np.asarray(gps, dtype=np.float32).reshape(-1)
-    if gps_np.size < 2:
-        gps_np = np.pad(gps_np, (0, 2 - gps_np.size), mode="constant")
-    gps_xy = gps_np[:2]
+    # Habitat GPS is usually 3D (x, y, z) or 2D (x, z) depending on config
+    # If 3D, Y is height (up). We want X and Z for top-down navigation.
+    if gps_np.size == 3:
+        gps_xy = np.array([gps_np[0], gps_np[2]], dtype=np.float32)
+    else:
+        # If 2D, assume it's already planar coordinates
+        if gps_np.size < 2:
+            gps_np = np.pad(gps_np, (0, 2 - gps_np.size), mode="constant")
+        gps_xy = gps_np[:2]
 
     compass = raw_obs.get("compass")
     compass_val = float(np.asarray(compass).reshape(-1)[0]) if compass is not None else 0.0
@@ -439,8 +452,14 @@ def main():
         while not env.episode_over:
             # ---- Build one action per agent ----
             actions: List[int] = []
+            # Ensure we have observations for all agents to avoid crossing logic
+            if len(obs_list) < num_agents:
+                print(f"WARNING: Expected {num_agents} obs but got {len(obs_list)}. Duplicating last obs.")
+                while len(obs_list) < num_agents:
+                    obs_list.append(obs_list[-1])
+
             for agent_idx in range(num_agents):
-                agent_obs = obs_list[agent_idx] if agent_idx < len(obs_list) else obs_list[0]
+                agent_obs = obs_list[agent_idx]
                 policy_input = prepare_policy_obs(agent_obs, args, env, agent_idx)
                 action_tensor, hidden_states[agent_idx] = policies[agent_idx].act(
                     policy_input,
@@ -448,8 +467,52 @@ def main():
                     prev_actions[agent_idx],
                     masks[agent_idx],
                 )
-                action_value = int(torch.as_tensor(action_tensor).view(-1)[0].item())
-                sim_action = torch_to_habitat.get(action_value, stop_action)
+                # Handle Waypoint (Teleport) vs Discrete
+                sim_action = stop_action
+                action_value = 0
+                
+                if action_tensor.ndim > 1 and action_tensor.shape[-1] == 2:
+                    # Waypoint logic: Teleport agent in Habitat
+                    # The policy outputs a target in the "GPS frame" (relative to start).
+                    # We must compute the delta and apply it to the absolute world position.
+                    target_xy = action_tensor[0].detach().cpu().numpy()
+                    current_gps = policy_input["gps"].detach().cpu().numpy()
+                    
+                    delta = target_xy - current_gps
+                    
+                    # Attempt to access simulator
+                    sim = getattr(env, "sim", None)
+                    if sim is None and hasattr(env, "_env"):
+                        sim = getattr(env._env, "sim", None)
+                    
+                    if sim:
+                        agent = sim.agents[agent_idx]
+                        state = agent.get_state()
+                        current_pos = state.position # [x, y, z] (Habitat usually Y-up)
+                        
+                        # Calculate new position by applying delta to World X/Z
+                        # Assuming GPS X -> World X, GPS Y -> World Z (standard Habitat)
+                        new_pos = np.array(current_pos)
+                        new_pos[0] += delta[0]
+                        new_pos[2] += delta[1]
+                        
+                        # Update rotation to face target (optional but good for visuals)
+                        # Note: We use the delta vector for rotation
+                        if np.linalg.norm(delta) > 1e-5:
+                            target_vec = np.array([delta[0], 0, delta[1]])
+                            target_vec = target_vec / np.linalg.norm(target_vec)
+                            # Habitat forward is FRONT (-Z).
+                            new_rot = quat_from_two_vectors(FRONT, target_vec)
+                            state.rotation = new_rot
+
+                        state.position = new_pos
+                        agent.set_state(state)
+                        
+                    sim_action = stop_action
+                    action_value = 0 # Dummy ID for prev_actions
+                else:
+                    action_value = int(torch.as_tensor(action_tensor).view(-1)[0].item())
+                    sim_action = torch_to_habitat.get(action_value, stop_action)
                 actions.append(sim_action)
                 prev_actions[agent_idx] = torch.tensor([[action_value]], dtype=torch.long)
                 masks[agent_idx] = torch.ones_like(masks[agent_idx])
