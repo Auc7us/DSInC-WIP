@@ -6,3 +6,5 @@
 *.log
 __pycache__/
 data/
+tmp_vis/
+tmp_vis_2/

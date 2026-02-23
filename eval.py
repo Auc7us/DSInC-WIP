@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 import numpy as np
 import torch
 import types
+import cv2
 
 # Import action classes to register them - must happen before habitat is imported
 # Add multi-robot-setting to path and import the nav module
@@ -21,7 +22,8 @@ importlib.import_module('habitat.tasks.nav.nav')
 
 repo_root = Path(__file__).resolve().parents[2]
 vlfm_root = repo_root / "vlfm"
-for path_entry in (repo_root, vlfm_root):
+alt_vlfm_root = repo_root / "cr-vlfm" / "vlfm"
+for path_entry in (repo_root, vlfm_root, alt_vlfm_root):
     entry_str = str(path_entry)
     if entry_str not in sys.path:
         sys.path.insert(0, entry_str)
@@ -45,17 +47,17 @@ except ImportError:  # pragma: no cover - runtime fallback
         RuntimeWarning,
     )
 
+# Import frontier_exploration submodules individually so that a failure in
+# base_explorer (which may depend on full Habitat) does not clobber the
+# working frontier_detection / fog_of_war modules with no-op stubs.
 try:
-    import frontier_exploration.base_explorer  # type: ignore
+    from frontier_exploration.frontier_detection import detect_frontier_waypoints as _fe_check  # type: ignore  # noqa: F401
+    from frontier_exploration.utils.fog_of_war import reveal_fog_of_war as _fow_check  # type: ignore  # noqa: F401
 except ImportError:  # pragma: no cover - runtime fallback
     frontier_pkg = types.ModuleType("frontier_exploration")
-    base_explorer_mod = types.ModuleType("frontier_exploration.base_explorer")
     frontier_detection_mod = types.ModuleType("frontier_exploration.frontier_detection")
     utils_pkg = types.ModuleType("frontier_exploration.utils")
     fog_of_war_mod = types.ModuleType("frontier_exploration.utils.fog_of_war")
-
-    class _FallbackBaseExplorer:
-        cls_uuid: str = "frontier_explorer"
 
     def _fallback_detect_frontier_waypoints(*args, **kwargs):
         return np.zeros((0, 2), dtype=np.int32)
@@ -63,23 +65,31 @@ except ImportError:  # pragma: no cover - runtime fallback
     def _fallback_reveal_fog_of_war(top_down_map, *args, **kwargs):
         return np.zeros_like(top_down_map, dtype=np.uint8)
 
-    base_explorer_mod.BaseExplorer = _FallbackBaseExplorer  # type: ignore[attr-defined]
     frontier_detection_mod.detect_frontier_waypoints = _fallback_detect_frontier_waypoints  # type: ignore[attr-defined]
     fog_of_war_mod.reveal_fog_of_war = _fallback_reveal_fog_of_war  # type: ignore[attr-defined]
     utils_pkg.fog_of_war = fog_of_war_mod  # type: ignore[attr-defined]
-    frontier_pkg.base_explorer = base_explorer_mod  # type: ignore[attr-defined]
     frontier_pkg.frontier_detection = frontier_detection_mod  # type: ignore[attr-defined]
     frontier_pkg.utils = utils_pkg  # type: ignore[attr-defined]
-    sys.modules["frontier_exploration"] = frontier_pkg
-    sys.modules["frontier_exploration.base_explorer"] = base_explorer_mod
-    sys.modules["frontier_exploration.frontier_detection"] = frontier_detection_mod
-    sys.modules["frontier_exploration.utils"] = utils_pkg
-    sys.modules["frontier_exploration.utils.fog_of_war"] = fog_of_war_mod
+    sys.modules.setdefault("frontier_exploration", frontier_pkg)
+    sys.modules.setdefault("frontier_exploration.frontier_detection", frontier_detection_mod)
+    sys.modules.setdefault("frontier_exploration.utils", utils_pkg)
+    sys.modules.setdefault("frontier_exploration.utils.fog_of_war", fog_of_war_mod)
     warnings.warn(
-        "frontier_exploration package not found; using minimal BaseExplorer stub. "
+        "frontier_exploration package not found; using minimal stubs. "
         "Install the upstream module for frontier-based exploration features.",
         RuntimeWarning,
     )
+
+try:
+    import frontier_exploration.base_explorer  # type: ignore  # noqa: F401
+except ImportError:  # pragma: no cover - base_explorer may need full Habitat
+    base_explorer_mod = types.ModuleType("frontier_exploration.base_explorer")
+
+    class _FallbackBaseExplorer:
+        cls_uuid: str = "frontier_explorer"
+
+    base_explorer_mod.BaseExplorer = _FallbackBaseExplorer  # type: ignore[attr-defined]
+    sys.modules.setdefault("frontier_exploration.base_explorer", base_explorer_mod)
 
 try:
     import open3d  # type: ignore  # noqa: F401
@@ -144,6 +154,7 @@ from utils.spawn_additional_agent import (
     randomize_agent_after_reset,
     get_scene_and_episode,
 )
+from utils.fmm_planner import FMMPlanner
 
 @habitat.registry.register_action_space_configuration
 class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
@@ -200,11 +211,63 @@ class HabitatDSInCPolicy(ChronoITMPolicyV2):
             return TorchActionIDs.TURN_RIGHT
         return TorchActionIDs.MOVE_FORWARD
 
+    def _compute_fmm_stg(self, goal_xy: np.ndarray) -> Any:
+        """Compute an obstacle-aware short-term goal using the current navigable map."""
+        obstacle_map = getattr(self, "_obstacle_map", None)
+        if obstacle_map is None or not hasattr(obstacle_map, "_navigable_map"):
+            return None
+
+        navigable = np.asarray(obstacle_map._navigable_map, dtype=np.uint8)
+        if navigable.ndim != 2 or navigable.size == 0:
+            return None
+
+        robot_xy = np.asarray(self._observations_cache["robot_xy"], dtype=np.float32)
+        robot_px = obstacle_map._xy_to_px(robot_xy.reshape(1, 2))[0]
+        goal_px = obstacle_map._xy_to_px(goal_xy.reshape(1, 2))[0]
+
+        h, w = navigable.shape
+        rx = int(np.clip(robot_px[0], 0, w - 1))
+        ry = int(np.clip(robot_px[1], 0, h - 1))
+        gx = int(np.clip(goal_px[0], 0, w - 1))
+        gy = int(np.clip(goal_px[1], 0, h - 1))
+
+        traversible = navigable.copy()
+        traversible[ry, rx] = 1
+
+        goal_map = np.zeros_like(traversible, dtype=np.uint8)
+        cv2.circle(goal_map, (gx, gy), 6, 1, -1)
+        goal_map = ((goal_map > 0) & (traversible > 0)).astype(np.uint8)
+        if not np.any(goal_map):
+            if traversible[gy, gx] == 0:
+                return None
+            goal_map[gy, gx] = 1
+
+        planner = FMMPlanner(traversible, scale=1, step_size=5)
+        planner.set_multi_goal(goal_map)
+        stg_row, stg_col, _, stop = planner.get_short_term_goal([ry, rx])
+        if stop:
+            return goal_xy
+
+        stg_col = int(np.clip(round(stg_col), 0, w - 1))
+        stg_row = int(np.clip(round(stg_row), 0, h - 1))
+        stg_xy = obstacle_map._px_to_xy(np.array([[stg_col, stg_row]], dtype=np.int32))[0]
+        return np.asarray(stg_xy, dtype=np.float32)
+
     def _pointnav(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
-        return self._discrete_pointnav(goal, stop)
+        goal_xy = np.asarray(goal, dtype=np.float32)
+        if stop:
+            robot_xy = np.asarray(self._observations_cache["robot_xy"], dtype=np.float32)
+            if float(np.linalg.norm(goal_xy - robot_xy)) <= self._stop_distance:
+                self._called_stop = True
+                return TorchActionIDs.STOP
+
+        stg_xy = self._compute_fmm_stg(goal_xy)
+        if stg_xy is None:
+            return self._discrete_pointnav(goal_xy, allow_stop=stop)
+        return self._discrete_pointnav(stg_xy, allow_stop=False)
 
     def _pointnav_navigate(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
-        return self._discrete_pointnav(goal, stop)
+        return self._pointnav(goal, stop)
 
 
 def goal_index_to_name(goal_idx: int) -> str:
@@ -262,28 +325,30 @@ def prepare_policy_obs(
     depth_np = np.asarray(depth, dtype=np.float32)
     if depth_np.ndim == 3 and depth_np.shape[-1] == 1:
         depth_np = depth_np[..., 0]
-    depth_np = np.nan_to_num(depth_np, nan=args.max_depth, posinf=args.max_depth)
-    denom = max(args.max_depth - args.min_depth, 1e-6)
-    depth_norm = (depth_np - args.min_depth) / denom
+    # Habitat's depth sensor already normalizes to [0, 1] when
+    # NORMALIZE_DEPTH=True (the default).  Only clean up NaN/inf values;
+    # do NOT re-normalize or the signal collapses to near-zero.
+    depth_norm = np.nan_to_num(depth_np, nan=1.0, posinf=1.0)
     depth_norm = np.clip(depth_norm, 0.0, 1.0)
-    if np.isnan(depth_norm).any():
-        depth_norm = np.nan_to_num(depth_norm, nan=1.0)
-    if np.all(depth_norm == 0):
-        depth_norm = np.zeros_like(depth_norm, dtype=np.float32)
 
     gps = raw_obs.get("gps")
     if gps is None:
         raise KeyError("GPS sensor missing from observation.")
     gps_np = np.asarray(gps, dtype=np.float32).reshape(-1)
-    # Habitat GPS is usually 3D (x, y, z) or 2D (x, z) depending on config
-    # If 3D, Y is height (up). We want X and Z for top-down navigation.
+    # Habitat's 2D EpisodicGPSSensor returns (forward, right) in the episode
+    # start frame.  The VLFM policy (written for Chrono) expects (forward, LEFT)
+    # so that atan2(y, x) is consistent with the compass convention (positive =
+    # turned left / CCW).  We negate the second component to convert.
+    # Ref: DSInC agents do the same: curr_sim_pose = [gps[0], -gps[1], compass[0]]
     if gps_np.size == 3:
-        gps_xy = np.array([gps_np[0], gps_np[2]], dtype=np.float32)
+        # 3D GPS: [X_start(right), Y_start(up), Z_start(backward)]
+        # → (forward, left) = (-Z_start, -X_start)
+        gps_xy = np.array([-gps_np[2], -gps_np[0]], dtype=np.float32)
     else:
-        # If 2D, assume it's already planar coordinates
+        # 2D GPS: [forward, right] → negate right to get left
         if gps_np.size < 2:
             gps_np = np.pad(gps_np, (0, 2 - gps_np.size), mode="constant")
-        gps_xy = gps_np[:2]
+        gps_xy = np.array([gps_np[0], -gps_np[1]], dtype=np.float32)
 
     compass = raw_obs.get("compass")
     compass_val = float(np.asarray(compass).reshape(-1)[0]) if compass is not None else 0.0
@@ -473,8 +538,11 @@ def main():
                 
                 if action_tensor.ndim > 1 and action_tensor.shape[-1] == 2:
                     # Waypoint logic: Teleport agent in Habitat
-                    # The policy outputs a target in the "GPS frame" (relative to start).
-                    # We must compute the delta and apply it to the absolute world position.
+                    # The policy outputs a target in the corrected GPS frame
+                    # (forward, left) relative to episode start.
+                    # delta[0] = forward, delta[1] = left in the episode frame.
+                    # To convert to Habitat world coords we need to rotate back
+                    # through the episode start orientation.
                     target_xy = action_tensor[0].detach().cpu().numpy()
                     current_gps = policy_input["gps"].detach().cpu().numpy()
                     
@@ -488,18 +556,33 @@ def main():
                     if sim:
                         agent = sim.agents[agent_idx]
                         state = agent.get_state()
-                        current_pos = state.position # [x, y, z] (Habitat usually Y-up)
+                        current_pos = state.position  # [x, y, z] (Habitat Y-up)
                         
-                        # Calculate new position by applying delta to World X/Z
-                        # Assuming GPS X -> World X, GPS Y -> World Z (standard Habitat)
-                        new_pos = np.array(current_pos)
-                        new_pos[0] += delta[0]
-                        new_pos[2] += delta[1]
+                        # Convert delta from GPS (forward, left) to the episode
+                        # start frame: X_start=right=-left, Y_start=up, Z_start=backward=-forward
+                        delta_start = np.array([-delta[1], 0.0, -delta[0]])
                         
-                        # Update rotation to face target (optional but good for visuals)
-                        # Note: We use the delta vector for rotation
-                        if np.linalg.norm(delta) > 1e-5:
-                            target_vec = np.array([delta[0], 0, delta[1]])
+                        # Rotate from episode start frame to world frame
+                        base_env = getattr(env, "_env", env)
+                        episode = getattr(base_env, "current_episode", None)
+                        if episode is not None:
+                            rot_start = quaternion.from_float_array(
+                                quaternion_from_coeff(episode.start_rotation).components
+                            ) if not isinstance(
+                                quaternion_from_coeff(episode.start_rotation), quaternion.quaternion
+                            ) else quaternion_from_coeff(episode.start_rotation)
+                            from habitat_sim.utils.common import quaternion_rotate_vector as qrv
+                            delta_world = qrv(rot_start, delta_start)
+                        else:
+                            # Fallback: assume start frame ≈ world frame
+                            delta_world = delta_start
+                        
+                        new_pos = np.array(current_pos) + delta_world
+                        
+                        # Update rotation to face movement direction
+                        if np.linalg.norm(delta_world) > 1e-5:
+                            target_vec = delta_world.copy()
+                            target_vec[1] = 0.0  # keep horizontal
                             target_vec = target_vec / np.linalg.norm(target_vec)
                             # Habitat forward is FRONT (-Z).
                             new_rot = quat_from_two_vectors(FRONT, target_vec)
@@ -533,3 +616,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+#new
