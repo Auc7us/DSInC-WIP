@@ -234,6 +234,13 @@ class HabitatDSInCPolicy(ChronoITMPolicyV2):
         traversible = navigable.copy()
         traversible[ry, rx] = 1
 
+        # Lightweight direct-line blockage check for debug/status reporting.
+        line_rows = np.rint(np.linspace(ry, gy, num=30)).astype(np.int32)
+        line_cols = np.rint(np.linspace(rx, gx, num=30)).astype(np.int32)
+        line_rows = np.clip(line_rows, 0, h - 1)
+        line_cols = np.clip(line_cols, 0, w - 1)
+        direct_blocked = bool(np.any(traversible[line_rows, line_cols] == 0))
+
         goal_map = np.zeros_like(traversible, dtype=np.uint8)
         cv2.circle(goal_map, (gx, gy), 6, 1, -1)
         goal_map = ((goal_map > 0) & (traversible > 0)).astype(np.uint8)
@@ -244,14 +251,15 @@ class HabitatDSInCPolicy(ChronoITMPolicyV2):
 
         planner = FMMPlanner(traversible, scale=1, step_size=5)
         planner.set_multi_goal(goal_map)
-        stg_row, stg_col, _, stop = planner.get_short_term_goal([ry, rx])
+        stg_row, stg_col, replan, stop = planner.get_short_term_goal([ry, rx])
         if stop:
-            return goal_xy
+            return goal_xy, direct_blocked
 
         stg_col = int(np.clip(round(stg_col), 0, w - 1))
         stg_row = int(np.clip(round(stg_row), 0, h - 1))
         stg_xy = obstacle_map._px_to_xy(np.array([[stg_col, stg_row]], dtype=np.int32))[0]
-        return np.asarray(stg_xy, dtype=np.float32)
+        blocked_by_obstacle = bool(direct_blocked or replan)
+        return np.asarray(stg_xy, dtype=np.float32), blocked_by_obstacle
 
     def _pointnav(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
         goal_xy = np.asarray(goal, dtype=np.float32)
@@ -261,9 +269,12 @@ class HabitatDSInCPolicy(ChronoITMPolicyV2):
                 self._called_stop = True
                 return TorchActionIDs.STOP
 
-        stg_xy = self._compute_fmm_stg(goal_xy)
-        if stg_xy is None:
+        stg_result = self._compute_fmm_stg(goal_xy)
+        if stg_result is None:
+            self._policy_info["blocked_by_obstacle"] = "n/a"
             return self._discrete_pointnav(goal_xy, allow_stop=stop)
+        stg_xy, blocked_by_obstacle = stg_result
+        self._policy_info["blocked_by_obstacle"] = bool(blocked_by_obstacle)
         return self._discrete_pointnav(stg_xy, allow_stop=False)
 
     def _pointnav_navigate(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
@@ -487,6 +498,7 @@ def main():
     os.makedirs(first_frames_root, exist_ok=True)
 
     for ep in range(num_episodes):
+        os.environ["VLFM_EPISODE_NUM"] = str(ep + 1)
         obs = env.reset()
         scene_id, episode_id = get_scene_and_episode(env)
         obs_list = ensure_agent_obs_list(obs)
