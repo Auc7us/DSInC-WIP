@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import math
+import csv
 import logging
 import warnings
 from pathlib import Path
@@ -380,6 +381,60 @@ def prepare_policy_obs(
     return obs_dict
 
 
+def get_eval_metrics(env: Any) -> Dict[str, Any]:
+    get_metrics_fn = getattr(env, "get_metrics", None)
+    if callable(get_metrics_fn):
+        try:
+            metrics = get_metrics_fn()
+            if isinstance(metrics, dict):
+                return metrics
+        except Exception:
+            pass
+    base_env = getattr(env, "_env", None)
+    get_metrics_fn = getattr(base_env, "get_metrics", None)
+    if callable(get_metrics_fn):
+        try:
+            metrics = get_metrics_fn()
+            if isinstance(metrics, dict):
+                return metrics
+        except Exception:
+            pass
+    return {}
+
+
+def collect_metric_values(metrics: Any, metric_name: str) -> List[float]:
+    values: List[float] = []
+    target = metric_name.lower()
+    if isinstance(metrics, dict):
+        for key, value in metrics.items():
+            if isinstance(key, str) and key.lower() == target and isinstance(value, (int, float, bool, np.number)):
+                values.append(float(value))
+            values.extend(collect_metric_values(value, metric_name))
+    elif isinstance(metrics, (list, tuple)):
+        for item in metrics:
+            values.extend(collect_metric_values(item, metric_name))
+    return values
+
+
+def get_sim(env: Any) -> Any:
+    sim = getattr(env, "sim", None)
+    if sim is None and hasattr(env, "_env"):
+        sim = getattr(env._env, "sim", None)
+    return sim
+
+
+def get_agent_position(sim: Any, agent_idx: int = 0) -> Any:
+    if sim is None:
+        return None
+    try:
+        if hasattr(sim, "agents") and len(sim.agents) > agent_idx:
+            state = sim.agents[agent_idx].get_state()
+            return np.asarray(state.position, dtype=np.float32)
+    except Exception:
+        return None
+    return None
+
+
 def main():
     args = get_args()
 
@@ -425,13 +480,21 @@ def main():
     # ------------------------------------------------------------------
     log_dir = f"{args.dump_location}/logs/{args.exp_name}/"
     os.makedirs(log_dir, exist_ok=True)
+    log_file_path = os.path.join(log_dir, "output.log")
+    episode_csv_path = os.path.join(log_dir, "episode_metrics.csv")
+    csv_header_written = os.path.exists(episode_csv_path) and os.path.getsize(episode_csv_path) > 0
     logging.basicConfig(
-        filename=os.path.join(log_dir, "output.log"),
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[
+            logging.FileHandler(log_file_path, mode="a"),
+            logging.StreamHandler(sys.stdout),
+        ],
+        force=True,
     )
-    print(f"[multi-eval] episodes={num_episodes}, agents={num_agents}")
-    logging.info(f"episodes={num_episodes}, agents={num_agents}")
+    start_msg = f"[multi-eval] episodes={num_episodes}, agents={num_agents}, log_file={log_file_path}"
+    print(start_msg)
+    logging.info(start_msg)
 
     # ------------------------------------------------------------------
     # Action helpers: map names -> enum ids (for your policy convenience)
@@ -493,6 +556,9 @@ def main():
     # ------------------------------------------------------------------
     t0 = time.time()
     steps_total = 0
+    episodes_success = 0
+    episodes_with_spl = 0
+    spl_total = 0.0
 
     first_frames_root = f"{args.dump_location}/first_frames/{args.exp_name}"
     os.makedirs(first_frames_root, exist_ok=True)
@@ -502,6 +568,9 @@ def main():
         obs = env.reset()
         scene_id, episode_id = get_scene_and_episode(env)
         obs_list = ensure_agent_obs_list(obs)
+        reset_metrics = get_eval_metrics(env)
+        min_path_values = collect_metric_values(reset_metrics, "distance_to_goal")
+        episode_min_path_length = max(min_path_values) if min_path_values else None
 
         # derive a per-episode seed from your global seed (for reproducible variety)
         global_seed = int(config_env.SEED)
@@ -526,6 +595,10 @@ def main():
         # my_policy_state = [None for _ in range(num_agents)]
         save_rgb_first_frame_per_episode(env, obs, first_frames_root)
         log_spawn_states(env, logging)
+        episode_steps = 0
+        episode_path_length = 0.0
+        sim = get_sim(env)
+        prev_pos = get_agent_position(sim, agent_idx=0)
         while not env.episode_over:
             # ---- Build one action per agent ----
             actions: List[int] = []
@@ -615,15 +688,85 @@ def main():
             obs = env.step(actions)
             obs_list = ensure_agent_obs_list(obs)
             steps_total += 1
+            episode_steps += 1
+            curr_pos = get_agent_position(sim, agent_idx=0)
+            if prev_pos is not None and curr_pos is not None:
+                episode_path_length += float(np.linalg.norm(curr_pos - prev_pos))
+            prev_pos = curr_pos
 
-        # ---- Per-episode logging (customize for your metrics) ----
-        msg = f"[episode {ep+1}/{num_episodes}] steps_total={steps_total}"
+        metrics = get_eval_metrics(env)
+        success_values = collect_metric_values(metrics, "success")
+        spl_values = collect_metric_values(metrics, "spl")
+
+        episode_success = max(success_values) > 0.5 if success_values else False
+        if episode_success:
+            episodes_success += 1
+        episode_spl = max(spl_values) if spl_values else None
+        if episode_spl is not None:
+            episodes_with_spl += 1
+            spl_total += float(episode_spl)
+
+        sr_pass_by_steps = int(episode_steps < args.max_episode_length)
+        outcome = "success" if episode_success else "failure"
+        steps_to_target = episode_steps if episode_success else "NA"
+        spl_str = f"{episode_spl:.3f}" if episode_spl is not None else "NA"
+        min_path_str = f"{episode_min_path_length:.3f}" if episode_min_path_length is not None else "NA"
+        msg = (
+            f"[episode {ep+1}/{num_episodes}] "
+            f"outcome={outcome} episode_steps={episode_steps} "
+            f"path_length={episode_path_length:.3f} min_path_length={min_path_str} "
+            f"steps_to_target={steps_to_target} spl={spl_str} sr_pass_by_steps={sr_pass_by_steps} "
+            f"scene={scene_id} episode_id={episode_id}"
+        )
         print(msg)
         logging.info(msg)
+        with open(episode_csv_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not csv_header_written:
+                writer.writerow(
+                    [
+                        "episode_index",
+                        "num_episodes",
+                        "scene",
+                        "episode_id",
+                        "outcome",
+                        "success_metric",
+                        "sr_pass_by_steps",
+                        "episode_steps",
+                        "steps_to_target",
+                        "path_length",
+                        "min_path_length",
+                        "spl_metric",
+                    ]
+                )
+                csv_header_written = True
+            writer.writerow(
+                [
+                    ep + 1,
+                    num_episodes,
+                    scene_id,
+                    episode_id,
+                    outcome,
+                    float(episode_success),
+                    sr_pass_by_steps,
+                    episode_steps,
+                    steps_to_target,
+                    f"{episode_path_length:.6f}",
+                    "" if episode_min_path_length is None else f"{float(episode_min_path_length):.6f}",
+                    "" if episode_spl is None else f"{float(episode_spl):.6f}",
+                ]
+            )
 
     # Done
     dt = time.time() - t0
-    print(f"[multi-eval] Done in {dt:.1f}s, FPS ~ {steps_total/max(dt,1e-6):.2f}")
+    sr = episodes_success / max(num_episodes, 1)
+    avg_spl = spl_total / max(episodes_with_spl, 1)
+    summary = (
+        f"[multi-eval] Done in {dt:.1f}s, FPS ~ {steps_total/max(dt,1e-6):.2f} "
+        f"SR={sr:.3f} avg_SPL={avg_spl:.3f}"
+    )
+    print(summary)
+    logging.info(summary)
 
 
 if __name__ == "__main__":
