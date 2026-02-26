@@ -1,7 +1,6 @@
 import os
 import sys
 import time
-import math
 import csv
 import logging
 import warnings
@@ -11,7 +10,6 @@ from typing import Any, Dict, List
 import numpy as np
 import torch
 import types
-import cv2
 
 # Import action classes to register them - must happen before habitat is imported
 # Add multi-robot-setting to path and import the nav module
@@ -130,9 +128,6 @@ from habitat.sims.habitat_simulator.actions import (
     HabitatSimActions,
     HabitatSimV1ActionSpaceConfiguration,
 )
-import quaternion
-from habitat_sim.utils.common import quat_from_angle_axis, quat_from_two_vectors
-from habitat_sim.geo import FRONT
 
 
 from envs.habitat.multi_agent_env_vlm import Multi_Agent_Env
@@ -145,8 +140,6 @@ from vlfm.policy.chrono_policy_DSInC import (
 )
 from constants import hm3d_category, category_to_id, object_category
 
-from PIL import Image
-
 from utils.debug_data import (
     log_spawn_states,
     save_rgb_first_frame_per_episode,
@@ -155,7 +148,6 @@ from utils.spawn_additional_agent import (
     randomize_agent_after_reset,
     get_scene_and_episode,
 )
-from utils.fmm_planner import FMMPlanner
 
 @habitat.registry.register_action_space_configuration
 class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
@@ -178,108 +170,7 @@ GOAL_NAME_PRIORITY = [
 
 
 class HabitatDSInCPolicy(ChronoITMPolicyV2):
-    def __init__(
-        self,
-        *args: Any,
-        angle_threshold_deg: float = 15.0,
-        stop_distance: float = 0.5,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self._angle_threshold = math.radians(angle_threshold_deg)
-        self._stop_distance = stop_distance
-
-    @staticmethod
-    def _wrap_to_pi(angle: float) -> float:
-        return (angle + math.pi) % (2 * math.pi) - math.pi
-
-    def _discrete_pointnav(self, goal: np.ndarray, allow_stop: bool) -> torch.Tensor:
-        robot_xy = np.asarray(self._observations_cache["robot_xy"], dtype=np.float32)
-        heading = float(self._observations_cache["robot_heading"])
-        goal_xy = np.asarray(goal, dtype=np.float32)
-        delta = goal_xy - robot_xy
-        distance = float(np.linalg.norm(delta))
-        if allow_stop and distance <= self._stop_distance:
-            self._called_stop = True
-            return TorchActionIDs.STOP
-        if distance <= 1e-3:
-            return TorchActionIDs.STOP
-        desired_heading = math.atan2(delta[1], delta[0])
-        heading_err = self._wrap_to_pi(desired_heading - heading)
-        if heading_err > self._angle_threshold:
-            return TorchActionIDs.TURN_LEFT
-        if heading_err < -self._angle_threshold:
-            return TorchActionIDs.TURN_RIGHT
-        return TorchActionIDs.MOVE_FORWARD
-
-    def _compute_fmm_stg(self, goal_xy: np.ndarray) -> Any:
-        """Compute an obstacle-aware short-term goal using the current navigable map."""
-        obstacle_map = getattr(self, "_obstacle_map", None)
-        if obstacle_map is None or not hasattr(obstacle_map, "_navigable_map"):
-            return None
-
-        navigable = np.asarray(obstacle_map._navigable_map, dtype=np.uint8)
-        if navigable.ndim != 2 or navigable.size == 0:
-            return None
-
-        robot_xy = np.asarray(self._observations_cache["robot_xy"], dtype=np.float32)
-        robot_px = obstacle_map._xy_to_px(robot_xy.reshape(1, 2))[0]
-        goal_px = obstacle_map._xy_to_px(goal_xy.reshape(1, 2))[0]
-
-        h, w = navigable.shape
-        rx = int(np.clip(robot_px[0], 0, w - 1))
-        ry = int(np.clip(robot_px[1], 0, h - 1))
-        gx = int(np.clip(goal_px[0], 0, w - 1))
-        gy = int(np.clip(goal_px[1], 0, h - 1))
-
-        traversible = navigable.copy()
-        traversible[ry, rx] = 1
-
-        # Lightweight direct-line blockage check for debug/status reporting.
-        line_rows = np.rint(np.linspace(ry, gy, num=30)).astype(np.int32)
-        line_cols = np.rint(np.linspace(rx, gx, num=30)).astype(np.int32)
-        line_rows = np.clip(line_rows, 0, h - 1)
-        line_cols = np.clip(line_cols, 0, w - 1)
-        direct_blocked = bool(np.any(traversible[line_rows, line_cols] == 0))
-
-        goal_map = np.zeros_like(traversible, dtype=np.uint8)
-        cv2.circle(goal_map, (gx, gy), 6, 1, -1)
-        goal_map = ((goal_map > 0) & (traversible > 0)).astype(np.uint8)
-        if not np.any(goal_map):
-            if traversible[gy, gx] == 0:
-                return None
-            goal_map[gy, gx] = 1
-
-        planner = FMMPlanner(traversible, scale=1, step_size=5)
-        planner.set_multi_goal(goal_map)
-        stg_row, stg_col, replan, stop = planner.get_short_term_goal([ry, rx])
-        if stop:
-            return goal_xy, direct_blocked
-
-        stg_col = int(np.clip(round(stg_col), 0, w - 1))
-        stg_row = int(np.clip(round(stg_row), 0, h - 1))
-        stg_xy = obstacle_map._px_to_xy(np.array([[stg_col, stg_row]], dtype=np.int32))[0]
-        blocked_by_obstacle = bool(direct_blocked or replan)
-        return np.asarray(stg_xy, dtype=np.float32), blocked_by_obstacle
-
-    def _pointnav(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
-        goal_xy = np.asarray(goal, dtype=np.float32)
-        if stop:
-            robot_xy = np.asarray(self._observations_cache["robot_xy"], dtype=np.float32)
-            if float(np.linalg.norm(goal_xy - robot_xy)) <= self._stop_distance:
-                self._called_stop = True
-                return TorchActionIDs.STOP
-
-        stg_result = self._compute_fmm_stg(goal_xy)
-        if stg_result is None:
-            self._policy_info["blocked_by_obstacle"] = "n/a"
-            return self._discrete_pointnav(goal_xy, allow_stop=stop)
-        stg_xy, blocked_by_obstacle = stg_result
-        self._policy_info["blocked_by_obstacle"] = bool(blocked_by_obstacle)
-        return self._discrete_pointnav(stg_xy, allow_stop=False)
-
-    def _pointnav_navigate(self, goal: np.ndarray, stop: bool = False) -> torch.Tensor:
-        return self._pointnav(goal, stop)
+    pass
 
 
 def goal_index_to_name(goal_idx: int) -> str:
@@ -435,6 +326,18 @@ def get_agent_position(sim: Any, agent_idx: int = 0) -> Any:
     return None
 
 
+def resolve_pointnav_weights_path(repo_root: Path) -> Path:
+    """Use the DSInC PointNav checkpoint path."""
+    weights_path = repo_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth"
+    if weights_path.is_file():
+        return weights_path
+    raise FileNotFoundError(
+        "Expected PointNav weights at:\n"
+        f"  - {weights_path}\n"
+        "File not found."
+    )
+
+
 def main():
     args = get_args()
 
@@ -519,7 +422,7 @@ def main():
 
     # Instantiate DSInC policies (one per agent) with shared feature exchange
     comms_manager = FusedFeatureExchangeManager()
-    policy_weights_path = Path(__file__).resolve().parents[2] / "vlfm" / "data" / "pointnav_weights.pth"
+    policy_weights_path = resolve_pointnav_weights_path(repo_root)
     policies: List[HabitatDSInCPolicy] = []
     for agent_idx in range(num_agents):
         policies.append(
@@ -546,8 +449,6 @@ def main():
                 agent_radius=0.15,
                 robot_id=agent_idx + 1,
                 comms_manager=comms_manager,
-                angle_threshold_deg=15.0,
-                stop_distance=0.5,
             )
         )
 
@@ -617,70 +518,14 @@ def main():
                     prev_actions[agent_idx],
                     masks[agent_idx],
                 )
-                # Handle Waypoint (Teleport) vs Discrete
-                sim_action = stop_action
-                action_value = 0
-                
-                if action_tensor.ndim > 1 and action_tensor.shape[-1] == 2:
-                    # Waypoint logic: Teleport agent in Habitat
-                    # The policy outputs a target in the corrected GPS frame
-                    # (forward, left) relative to episode start.
-                    # delta[0] = forward, delta[1] = left in the episode frame.
-                    # To convert to Habitat world coords we need to rotate back
-                    # through the episode start orientation.
-                    target_xy = action_tensor[0].detach().cpu().numpy()
-                    current_gps = policy_input["gps"].detach().cpu().numpy()
-                    
-                    delta = target_xy - current_gps
-                    
-                    # Attempt to access simulator
-                    sim = getattr(env, "sim", None)
-                    if sim is None and hasattr(env, "_env"):
-                        sim = getattr(env._env, "sim", None)
-                    
-                    if sim:
-                        agent = sim.agents[agent_idx]
-                        state = agent.get_state()
-                        current_pos = state.position  # [x, y, z] (Habitat Y-up)
-                        
-                        # Convert delta from GPS (forward, left) to the episode
-                        # start frame: X_start=right=-left, Y_start=up, Z_start=backward=-forward
-                        delta_start = np.array([-delta[1], 0.0, -delta[0]])
-                        
-                        # Rotate from episode start frame to world frame
-                        base_env = getattr(env, "_env", env)
-                        episode = getattr(base_env, "current_episode", None)
-                        if episode is not None:
-                            rot_start = quaternion.from_float_array(
-                                quaternion_from_coeff(episode.start_rotation).components
-                            ) if not isinstance(
-                                quaternion_from_coeff(episode.start_rotation), quaternion.quaternion
-                            ) else quaternion_from_coeff(episode.start_rotation)
-                            from habitat_sim.utils.common import quaternion_rotate_vector as qrv
-                            delta_world = qrv(rot_start, delta_start)
-                        else:
-                            # Fallback: assume start frame ≈ world frame
-                            delta_world = delta_start
-                        
-                        new_pos = np.array(current_pos) + delta_world
-                        
-                        # Update rotation to face movement direction
-                        if np.linalg.norm(delta_world) > 1e-5:
-                            target_vec = delta_world.copy()
-                            target_vec[1] = 0.0  # keep horizontal
-                            target_vec = target_vec / np.linalg.norm(target_vec)
-                            # Habitat forward is FRONT (-Z).
-                            new_rot = quat_from_two_vectors(FRONT, target_vec)
-                            state.rotation = new_rot
-
-                        state.position = new_pos
-                        agent.set_state(state)
-                        
-                    sim_action = stop_action
-                    action_value = 0 # Dummy ID for prev_actions
-                else:
-                    action_value = int(torch.as_tensor(action_tensor).view(-1)[0].item())
-                    sim_action = torch_to_habitat.get(action_value, stop_action)
+                action_flat = torch.as_tensor(action_tensor).view(-1)
+                if action_flat.numel() != 1:
+                    raise ValueError(
+                        "Expected PointNav to output one discrete action id, "
+                        f"but got shape {tuple(action_tensor.shape)} with {action_flat.numel()} values."
+                    )
+                action_value = int(action_flat[0].item())
+                sim_action = torch_to_habitat.get(action_value, stop_action)
                 actions.append(sim_action)
                 prev_actions[agent_idx] = torch.tensor([[action_value]], dtype=torch.long)
                 masks[agent_idx] = torch.ones_like(masks[agent_idx])
