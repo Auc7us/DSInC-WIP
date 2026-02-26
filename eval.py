@@ -142,7 +142,6 @@ from constants import hm3d_category, category_to_id, object_category
 
 from utils.debug_data import (
     log_spawn_states,
-    save_rgb_first_frame_per_episode,
 )
 from utils.spawn_additional_agent import (
     randomize_agent_after_reset,
@@ -396,6 +395,20 @@ def compute_agent_goal_distance(
     return dist_f
 
 
+def update_agent_path_lengths(
+    sim: Any,
+    prev_positions: List[Optional[np.ndarray]],
+    path_lengths: List[float],
+) -> None:
+    for agent_idx in range(len(path_lengths)):
+        curr_pos = get_agent_position(sim, agent_idx=agent_idx)
+        if prev_positions[agent_idx] is not None and curr_pos is not None:
+            path_lengths[agent_idx] += float(
+                np.linalg.norm(curr_pos - prev_positions[agent_idx])
+            )
+        prev_positions[agent_idx] = curr_pos
+
+
 def resolve_pointnav_weights_path(repo_root: Path) -> Path:
     """Use the DSInC PointNav checkpoint path."""
     weights_path = repo_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth"
@@ -531,9 +544,6 @@ def main():
     episodes_with_spl = 0
     spl_total = 0.0
 
-    first_frames_root = f"{args.dump_location}/first_frames/{args.exp_name}"
-    os.makedirs(first_frames_root, exist_ok=True)
-
     for ep in range(num_episodes):
         os.environ["VLFM_EPISODE_NUM"] = str(ep + 1)
         obs = env.reset()
@@ -564,20 +574,33 @@ def main():
 
         # Example: if you want per-episode policy state, init it here
         # my_policy_state = [None for _ in range(num_agents)]
-        save_rgb_first_frame_per_episode(env, obs, first_frames_root)
         log_spawn_states(env, logging)
         episode_steps = 0
-        episode_path_length = 0.0
         episode_success = False
         termination_reason = "unknown"
-        success_distance_m = 1.0
+        success_distance_m = 0.5
         episode_object_found = False
         agent_object_found = [False] * num_agents
         agent_no_frontiers = [False] * num_agents
+        winner_agent_idx: Optional[int] = None
         sim = get_sim(env)
         agent_episodes = [get_episode_for_agent(env, i) for i in range(num_agents)]
         agent_goal_view_points = [extract_goal_view_points(env, i) for i in range(num_agents)]
-        prev_pos = get_agent_position(sim, agent_idx=0)
+        agent_start_distances = [
+            compute_agent_goal_distance(
+                sim,
+                i,
+                agent_goal_view_points[i],
+                agent_episodes[i],
+            )
+            for i in range(num_agents)
+        ]
+        if episode_min_path_length is None:
+            valid_start_distances = [d for d in agent_start_distances if d is not None]
+            if valid_start_distances:
+                episode_min_path_length = max(valid_start_distances)
+        agent_path_lengths = [0.0] * num_agents
+        agent_prev_positions = [get_agent_position(sim, agent_idx=i) for i in range(num_agents)]
         while True:
             agent_distances = [
                 compute_agent_goal_distance(
@@ -588,15 +611,6 @@ def main():
                 )
                 for i in range(num_agents)
             ]
-            if any(
-                agent_object_found[i]
-                and agent_distances[i] is not None
-                and agent_distances[i] <= success_distance_m
-                for i in range(num_agents)
-            ):
-                episode_success = True
-                termination_reason = f"found_and_distance<={success_distance_m:.1f}m"
-                break
             if all(agent_no_frontiers):
                 termination_reason = "all_agents_no_frontier"
                 break
@@ -615,6 +629,7 @@ def main():
                 while len(obs_list) < num_agents:
                     obs_list.append(obs_list[-1])
 
+            success_stop_emitted = False
             for agent_idx in range(num_agents):
                 if agent_no_frontiers[agent_idx]:
                     # Avoid STOP for inactive agents; a STOP from any one agent ends
@@ -645,13 +660,25 @@ def main():
                         f"but got shape {tuple(action_tensor.shape)} with {action_flat.numel()} values."
                     )
                 action_value = int(action_flat[0].item())
-                if is_no_frontier_signal(policies[agent_idx], action_value):
+                is_stop_action = action_value == int(TorchActionIDs.STOP.item())
+                success_stop = (
+                    is_stop_action
+                    and agent_object_found[agent_idx]
+                    and agent_distances[agent_idx] is not None
+                    and float(agent_distances[agent_idx]) <= success_distance_m
+                )
+                if success_stop:
+                    sim_action = stop_action
+                    if winner_agent_idx is None:
+                        winner_agent_idx = agent_idx
+                    success_stop_emitted = True
+                elif is_stop_action and is_no_frontier_signal(policies[agent_idx], action_value):
                     agent_no_frontiers[agent_idx] = True
                     sim_action = ACTION_SET["LEFT_S"]
                 else:
-                    # Never emit STOP directly from per-agent policy output, as
-                    # one STOP terminates the full multi-agent episode.
-                    if action_value == int(TorchActionIDs.STOP.item()):
+                    # Suppress non-success STOP from per-agent output, as one
+                    # raw STOP ends the full multi-agent episode.
+                    if is_stop_action:
                         sim_action = ACTION_SET["LEFT_S"]
                     else:
                         sim_action = torch_to_habitat.get(action_value, ACTION_SET["LEFT_S"])
@@ -662,25 +689,17 @@ def main():
             if any(agent_object_found):
                 episode_object_found = True
 
-            # If an agent already has visual confirmation and is close enough,
-            # terminate immediately without another env.step.
-            agent_distances_after_act = [
-                compute_agent_goal_distance(
-                    sim,
-                    i,
-                    agent_goal_view_points[i],
-                    agent_episodes[i],
-                )
-                for i in range(num_agents)
-            ]
-            if any(
-                agent_object_found[i]
-                and agent_distances_after_act[i] is not None
-                and agent_distances_after_act[i] <= success_distance_m
-                for i in range(num_agents)
-            ):
+            if success_stop_emitted:
+                obs = env.step(actions)
+                obs_list = ensure_agent_obs_list(obs)
+                steps_total += 1
+                episode_steps += 1
+                update_agent_path_lengths(sim, agent_prev_positions, agent_path_lengths)
                 episode_success = True
-                termination_reason = f"found_and_distance<={success_distance_m:.1f}m"
+                winning_agent = winner_agent_idx if winner_agent_idx is not None else 0
+                termination_reason = (
+                    f"success_stop_agent_{winning_agent+1}_distance<={success_distance_m:.1f}m"
+                )
                 break
 
             if all(agent_no_frontiers):
@@ -692,10 +711,7 @@ def main():
             obs_list = ensure_agent_obs_list(obs)
             steps_total += 1
             episode_steps += 1
-            curr_pos = get_agent_position(sim, agent_idx=0)
-            if prev_pos is not None and curr_pos is not None:
-                episode_path_length += float(np.linalg.norm(curr_pos - prev_pos))
-            prev_pos = curr_pos
+            update_agent_path_lengths(sim, agent_prev_positions, agent_path_lengths)
 
         metrics = get_eval_metrics(env)
         spl_values = collect_metric_values(metrics, "spl")
@@ -712,6 +728,13 @@ def main():
                 continue
         if episode_success:
             episodes_success += 1
+        if winner_agent_idx is not None:
+            episode_path_length = agent_path_lengths[winner_agent_idx]
+            winner_min_path = agent_start_distances[winner_agent_idx]
+            if winner_min_path is not None:
+                episode_min_path_length = winner_min_path
+        else:
+            episode_path_length = agent_path_lengths[0] if agent_path_lengths else 0.0
         episode_spl = max(spl_values) if spl_values else None
         if episode_spl is not None:
             episodes_with_spl += 1
