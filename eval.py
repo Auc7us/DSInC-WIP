@@ -628,12 +628,13 @@ def main():
 
                 agent_obs = obs_list[agent_idx]
                 policy_input = prepare_policy_obs(agent_obs, args, env, agent_idx)
-                action_tensor, hidden_states[agent_idx] = policies[agent_idx].act(
-                    policy_input,
-                    hidden_states[agent_idx],
-                    prev_actions[agent_idx],
-                    masks[agent_idx],
-                )
+                with torch.no_grad():
+                    action_tensor, hidden_states[agent_idx] = policies[agent_idx].act(
+                        policy_input,
+                        hidden_states[agent_idx],
+                        prev_actions[agent_idx],
+                        masks[agent_idx],
+                    )
                 policy_info = getattr(policies[agent_idx], "_policy_info", {})
                 if isinstance(policy_info, dict) and bool(policy_info.get("target_detected", False)):
                     agent_object_found[agent_idx] = True
