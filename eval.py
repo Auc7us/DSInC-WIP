@@ -5,7 +5,7 @@ import csv
 import logging
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -198,6 +198,37 @@ def resolve_goal_name(env: Any, agent_idx: int, goal_idx: int) -> str:
     return goal_index_to_name(goal_idx)
 
 
+def get_episode_for_agent(env: Any, agent_idx: int) -> Any:
+    base_env = getattr(env, "_env", env)
+    candidate = None
+    if hasattr(base_env, "current_episodes"):
+        episodes = getattr(base_env, "current_episodes")
+        if isinstance(episodes, (list, tuple)) and len(episodes) > 0:
+            candidate = episodes[min(agent_idx, len(episodes) - 1)]
+    if candidate is None and hasattr(base_env, "current_episode"):
+        candidate = getattr(base_env, "current_episode")
+    return candidate
+
+
+def extract_goal_view_points(env: Any, agent_idx: int) -> List[np.ndarray]:
+    episode = get_episode_for_agent(env, agent_idx)
+    if episode is None:
+        return []
+    points: List[np.ndarray] = []
+    goals = getattr(episode, "goals", None)
+    if isinstance(goals, (list, tuple)):
+        for goal in goals:
+            view_points = getattr(goal, "view_points", None)
+            if not isinstance(view_points, (list, tuple)):
+                continue
+            for view_point in view_points:
+                agent_state = getattr(view_point, "agent_state", None)
+                position = getattr(agent_state, "position", None)
+                if position is not None:
+                    points.append(np.asarray(position, dtype=np.float32))
+    return points
+
+
 def ensure_agent_obs_list(obs: Any) -> List[Dict[str, Any]]:
     if isinstance(obs, dict):
         agent_keys = [k for k in obs.keys() if isinstance(k, str) and k.startswith("agent_")]
@@ -307,6 +338,17 @@ def collect_metric_values(metrics: Any, metric_name: str) -> List[float]:
     return values
 
 
+def is_no_frontier_signal(policy: Any, action_value: int) -> bool:
+    if action_value != int(TorchActionIDs.STOP.item()):
+        return False
+    policy_info = getattr(policy, "_policy_info", {})
+    if not isinstance(policy_info, dict):
+        return False
+    mode = str(policy_info.get("mode", "")).lower()
+    action = str(policy_info.get("action", "")).upper()
+    return mode == "explore" and action == "STOP"
+
+
 def get_sim(env: Any) -> Any:
     sim = getattr(env, "sim", None)
     if sim is None and hasattr(env, "_env"):
@@ -324,6 +366,34 @@ def get_agent_position(sim: Any, agent_idx: int = 0) -> Any:
     except Exception:
         return None
     return None
+
+
+def compute_agent_goal_distance(
+    sim: Any,
+    agent_idx: int,
+    goal_view_points: List[np.ndarray],
+    episode: Any,
+) -> Optional[float]:
+    if sim is None or len(goal_view_points) == 0:
+        return None
+    try:
+        curr_pos = sim.get_agent_state(agent_id=agent_idx).position
+    except Exception:
+        try:
+            curr_pos = sim.agents[agent_idx].get_state().position
+        except Exception:
+            return None
+    try:
+        dist = sim.geodesic_distance(curr_pos, goal_view_points, episode)
+    except Exception:
+        try:
+            dist = sim.geodesic_distance(curr_pos, goal_view_points)
+        except Exception:
+            return None
+    dist_f = float(dist)
+    if not np.isfinite(dist_f):
+        return None
+    return dist_f
 
 
 def resolve_pointnav_weights_path(repo_root: Path) -> Path:
@@ -498,9 +568,45 @@ def main():
         log_spawn_states(env, logging)
         episode_steps = 0
         episode_path_length = 0.0
+        episode_success = False
+        termination_reason = "unknown"
+        success_distance_m = 1.0
+        episode_object_found = False
+        agent_object_found = [False] * num_agents
+        agent_no_frontiers = [False] * num_agents
         sim = get_sim(env)
+        agent_episodes = [get_episode_for_agent(env, i) for i in range(num_agents)]
+        agent_goal_view_points = [extract_goal_view_points(env, i) for i in range(num_agents)]
         prev_pos = get_agent_position(sim, agent_idx=0)
-        while not env.episode_over:
+        while True:
+            agent_distances = [
+                compute_agent_goal_distance(
+                    sim,
+                    i,
+                    agent_goal_view_points[i],
+                    agent_episodes[i],
+                )
+                for i in range(num_agents)
+            ]
+            if any(
+                agent_object_found[i]
+                and agent_distances[i] is not None
+                and agent_distances[i] <= success_distance_m
+                for i in range(num_agents)
+            ):
+                episode_success = True
+                termination_reason = f"found_and_distance<={success_distance_m:.1f}m"
+                break
+            if all(agent_no_frontiers):
+                termination_reason = "all_agents_no_frontier"
+                break
+            if episode_steps >= args.max_episode_length:
+                termination_reason = f"max_steps_{args.max_episode_length}"
+                break
+            if env.episode_over:
+                termination_reason = "env_episode_over"
+                break
+
             # ---- Build one action per agent ----
             actions: List[int] = []
             # Ensure we have observations for all agents to avoid crossing logic
@@ -510,6 +616,16 @@ def main():
                     obs_list.append(obs_list[-1])
 
             for agent_idx in range(num_agents):
+                if agent_no_frontiers[agent_idx]:
+                    # Avoid STOP for inactive agents; a STOP from any one agent ends
+                    # the full episode in this Habitat task implementation.
+                    actions.append(ACTION_SET["LEFT_S"])
+                    prev_actions[agent_idx] = torch.tensor(
+                        [[int(TorchActionIDs.TURN_LEFT.item())]], dtype=torch.long
+                    )
+                    masks[agent_idx] = torch.ones_like(masks[agent_idx])
+                    continue
+
                 agent_obs = obs_list[agent_idx]
                 policy_input = prepare_policy_obs(agent_obs, args, env, agent_idx)
                 action_tensor, hidden_states[agent_idx] = policies[agent_idx].act(
@@ -518,6 +634,9 @@ def main():
                     prev_actions[agent_idx],
                     masks[agent_idx],
                 )
+                policy_info = getattr(policies[agent_idx], "_policy_info", {})
+                if isinstance(policy_info, dict) and bool(policy_info.get("target_detected", False)):
+                    agent_object_found[agent_idx] = True
                 action_flat = torch.as_tensor(action_tensor).view(-1)
                 if action_flat.numel() != 1:
                     raise ValueError(
@@ -525,10 +644,48 @@ def main():
                         f"but got shape {tuple(action_tensor.shape)} with {action_flat.numel()} values."
                     )
                 action_value = int(action_flat[0].item())
-                sim_action = torch_to_habitat.get(action_value, stop_action)
+                if is_no_frontier_signal(policies[agent_idx], action_value):
+                    agent_no_frontiers[agent_idx] = True
+                    sim_action = ACTION_SET["LEFT_S"]
+                else:
+                    # Never emit STOP directly from per-agent policy output, as
+                    # one STOP terminates the full multi-agent episode.
+                    if action_value == int(TorchActionIDs.STOP.item()):
+                        sim_action = ACTION_SET["LEFT_S"]
+                    else:
+                        sim_action = torch_to_habitat.get(action_value, ACTION_SET["LEFT_S"])
                 actions.append(sim_action)
                 prev_actions[agent_idx] = torch.tensor([[action_value]], dtype=torch.long)
                 masks[agent_idx] = torch.ones_like(masks[agent_idx])
+
+            if any(agent_object_found):
+                episode_object_found = True
+
+            # If an agent already has visual confirmation and is close enough,
+            # terminate immediately without another env.step.
+            agent_distances_after_act = [
+                compute_agent_goal_distance(
+                    sim,
+                    i,
+                    agent_goal_view_points[i],
+                    agent_episodes[i],
+                )
+                for i in range(num_agents)
+            ]
+            if any(
+                agent_object_found[i]
+                and agent_distances_after_act[i] is not None
+                and agent_distances_after_act[i] <= success_distance_m
+                for i in range(num_agents)
+            ):
+                episode_success = True
+                termination_reason = f"found_and_distance<={success_distance_m:.1f}m"
+                break
+
+            if all(agent_no_frontiers):
+                termination_reason = "all_agents_no_frontier"
+                break
+
             # Step the env for all agents at once
             obs = env.step(actions)
             obs_list = ensure_agent_obs_list(obs)
@@ -540,10 +697,18 @@ def main():
             prev_pos = curr_pos
 
         metrics = get_eval_metrics(env)
-        success_values = collect_metric_values(metrics, "success")
         spl_values = collect_metric_values(metrics, "spl")
-
-        episode_success = max(success_values) > 0.5 if success_values else False
+        if any(agent_object_found):
+            episode_object_found = True
+        for policy in policies:
+            try:
+                target_name = getattr(policy, "_target_object", "")
+                obj_map = getattr(policy, "_object_map", None)
+                if target_name and obj_map is not None and bool(obj_map.has_object(target_name)):
+                    episode_object_found = True
+                    break
+            except Exception:
+                continue
         if episode_success:
             episodes_success += 1
         episode_spl = max(spl_values) if spl_values else None
@@ -551,16 +716,19 @@ def main():
             episodes_with_spl += 1
             spl_total += float(episode_spl)
 
-        sr_pass_by_steps = int(episode_steps < args.max_episode_length)
+        sr_pass_by_steps = int(episode_success and episode_steps <= args.max_episode_length)
         outcome = "success" if episode_success else "failure"
         steps_to_target = episode_steps if episode_success else "NA"
         spl_str = f"{episode_spl:.3f}" if episode_spl is not None else "NA"
         min_path_str = f"{episode_min_path_length:.3f}" if episode_min_path_length is not None else "NA"
+        object_found_str = "yes" if episode_object_found else "no"
         msg = (
             f"[episode {ep+1}/{num_episodes}] "
             f"outcome={outcome} episode_steps={episode_steps} "
             f"path_length={episode_path_length:.3f} min_path_length={min_path_str} "
             f"steps_to_target={steps_to_target} spl={spl_str} sr_pass_by_steps={sr_pass_by_steps} "
+            f"object_found={object_found_str} "
+            f"termination={termination_reason} no_frontier_agents={sum(agent_no_frontiers)}/{num_agents} "
             f"scene={scene_id} episode_id={episode_id}"
         )
         print(msg)
@@ -582,25 +750,26 @@ def main():
                         "path_length",
                         "min_path_length",
                         "spl_metric",
+                        "object_found",
                     ]
                 )
                 csv_header_written = True
-            writer.writerow(
-                [
-                    ep + 1,
-                    num_episodes,
-                    scene_id,
-                    episode_id,
-                    outcome,
-                    float(episode_success),
-                    sr_pass_by_steps,
-                    episode_steps,
-                    steps_to_target,
-                    f"{episode_path_length:.6f}",
-                    "" if episode_min_path_length is None else f"{float(episode_min_path_length):.6f}",
-                    "" if episode_spl is None else f"{float(episode_spl):.6f}",
-                ]
-            )
+            row = [
+                ep + 1,
+                num_episodes,
+                scene_id,
+                episode_id,
+                outcome,
+                float(episode_success),
+                sr_pass_by_steps,
+                episode_steps,
+                steps_to_target,
+                f"{episode_path_length:.6f}",
+                "" if episode_min_path_length is None else f"{float(episode_min_path_length):.6f}",
+                "" if episode_spl is None else f"{float(episode_spl):.6f}",
+                object_found_str,
+            ]
+            writer.writerow(row)
 
     # Done
     dt = time.time() - t0
