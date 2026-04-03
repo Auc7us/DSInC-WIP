@@ -653,6 +653,11 @@ def main():
                 policy_info = getattr(policies[agent_idx], "_policy_info", {})
                 if isinstance(policy_info, dict) and bool(policy_info.get("target_detected", False)):
                     agent_object_found[agent_idx] = True
+                policy_mode = (
+                    str(policy_info.get("mode", "")).lower()
+                    if isinstance(policy_info, dict)
+                    else ""
+                )
                 action_flat = torch.as_tensor(action_tensor).view(-1)
                 if action_flat.numel() != 1:
                     raise ValueError(
@@ -661,18 +666,24 @@ def main():
                     )
                 action_value = int(action_flat[0].item())
                 is_stop_action = action_value == int(TorchActionIDs.STOP.item())
+                distance_success = (
+                    agent_distances[agent_idx] is not None
+                    and float(agent_distances[agent_idx]) <= success_distance_m
+                 )
+                frontier_stop = is_stop_action and is_no_frontier_signal(
+                    policies[agent_idx], action_value
+                )
                 success_stop = (
                     is_stop_action
-                    and agent_object_found[agent_idx]
-                    and agent_distances[agent_idx] is not None
-                    and float(agent_distances[agent_idx]) <= success_distance_m
+                    and policy_mode == "navigate"
+                    and distance_success
                 )
                 if success_stop:
                     sim_action = stop_action
                     if winner_agent_idx is None:
                         winner_agent_idx = agent_idx
                     success_stop_emitted = True
-                elif is_stop_action and is_no_frontier_signal(policies[agent_idx], action_value):
+                elif frontier_stop:
                     agent_no_frontiers[agent_idx] = True
                     sim_action = ACTION_SET["LEFT_S"]
                 else:
