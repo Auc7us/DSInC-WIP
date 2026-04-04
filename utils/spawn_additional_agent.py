@@ -91,62 +91,134 @@ def randomize_agent_after_reset(
     spath = habitat_sim.ShortestPath()
     spath.requested_start = np.array(s_anchor.position, dtype=np.float32)
 
+    setattr(
+        env,
+        "_last_spawn_randomization",
+        {
+            "used_tier": None,
+            "used_relaxed_best": False,
+            "same_location": False,
+            "geodesic": None,
+            "euclidean": None,
+        },
+    )
+
     def sample_point():
         if hasattr(pf, "get_random_navigable_point"):
             return pf.get_random_navigable_point()
         return sim.sample_navigable_point()
 
-    def far_from_all_agents(p: np.ndarray) -> bool:
-        # Ensure at least min_euclidean distance from every other agent
+    def far_from_all_agents(p: np.ndarray, min_euclidean_req: float) -> bool:
         for i in range(num_agents):
             if i == agent_index:
                 continue
             pos_i = np.asarray(sim.get_agent_state(i).position, dtype=np.float32)
-            if float(np.linalg.norm(p - pos_i)) < float(min_euclidean):
+            if float(np.linalg.norm(p - pos_i)) < float(min_euclidean_req):
                 return False
         return True
 
-    best_p, best_d = None, -1.0
+    tiers = []
+    for geo_req, euc_req in (
+        (float(min_geodesic), float(min_euclidean)),
+        (7.0, 7.0),
+        (5.0, 5.0),
+        (3.0, 3.0),
+    ):
+        tier = (geo_req, euc_req)
+        if geo_req > 0 and euc_req > 0 and tier not in tiers:
+            tiers.append(tier)
 
-    for _ in range(max_tries):
-        p = np.asarray(sample_point(), dtype=np.float32)
+    best_p: Optional[np.ndarray] = None
+    best_d = -1.0
+    best_euc = -1.0
 
-        if abs(float(p[1]) - y_anchor) > same_floor_eps:
-            continue
-        if hasattr(pf, "is_navigable") and not pf.is_navigable(p):
-            continue
-        if not far_from_all_agents(p):
-            continue
+    for geo_req, euc_req in tiers:
+        for _ in range(max_tries):
+            p = np.asarray(sample_point(), dtype=np.float32)
 
-        spath.requested_end = p
-        if not pf.find_path(spath):
-            continue
+            if abs(float(p[1]) - y_anchor) > same_floor_eps:
+                continue
+            if hasattr(pf, "is_navigable") and not pf.is_navigable(p):
+                continue
 
-        d = float(spath.geodesic_distance)
-        if d >= min_geodesic:
-            # Reuse the existing state and only change position to keep rotation type intact
-            state = sim.get_agent_state(agent_index)
-            state.position = p
-            sim.get_agent(agent_index).set_state(state, True)
-            logging.info(
-                f"agent{agent_index} randomized to {p.tolist()} (geo={d:.2f}m)"
-            )
-            print(f"[spawn] agent{agent_index} -> pos={p.tolist()}  geodesic={d:.2f}m")
-            return p, d
+            euclid = float(np.linalg.norm(p - np.asarray(s_anchor.position, dtype=np.float32)))
+            if not far_from_all_agents(p, euc_req):
+                continue
 
-        if d > best_d:
-            best_p, best_d = p, d
+            spath.requested_end = p
+            if not pf.find_path(spath):
+                continue
+
+            d = float(spath.geodesic_distance)
+            if d > best_d:
+                best_p, best_d, best_euc = p, d, euclid
+
+            if d >= geo_req and euclid >= euc_req:
+                state = sim.get_agent_state(agent_index)
+                state.position = p
+                sim.get_agent(agent_index).set_state(state, True)
+                setattr(
+                    env,
+                    "_last_spawn_randomization",
+                    {
+                        "used_tier": (geo_req, euc_req),
+                        "used_relaxed_best": False,
+                        "same_location": False,
+                        "geodesic": d,
+                        "euclidean": euclid,
+                    },
+                )
+                logging.info(
+                    f"agent{agent_index} randomized to {p.tolist()} (geo={d:.2f}m, euclid={euclid:.2f}m, tier=({geo_req:.1f},{euc_req:.1f}))"
+                )
+                print(
+                    f"[spawn] agent{agent_index} -> pos={p.tolist()}  geodesic={d:.2f}m  euclid={euclid:.2f}m  tier=({geo_req:.1f},{euc_req:.1f})"
+                )
+                return p, d
 
     if best_p is not None:
         state = sim.get_agent_state(agent_index)
         state.position = best_p
         sim.get_agent(agent_index).set_state(state, True)
+        achieved_euclid = float(
+            np.linalg.norm(best_p - np.asarray(s_anchor.position, dtype=np.float32))
+        )
+        setattr(
+            env,
+            "_last_spawn_randomization",
+            {
+                "used_tier": None,
+                "used_relaxed_best": True,
+                "same_location": False,
+                "geodesic": best_d if best_d >= 0 else None,
+                "euclidean": achieved_euclid,
+            },
+        )
         logging.warning(
             f"Relaxed spawn for agent{agent_index}: best geodesic {best_d:.2f}m "
-            f"(< {min_geodesic}m)."
+            f"(< {min_geodesic}m), euclid={achieved_euclid:.2f}m."
         )
-        print(f"[spawn-relaxed] agent{agent_index} -> pos={best_p.tolist()}  geodesic={best_d:.2f}m")
+        print(
+            f"[spawn-relaxed] agent{agent_index} -> pos={best_p.tolist()}  geodesic={best_d:.2f}m  euclid={achieved_euclid:.2f}m"
+        )
         return best_p, best_d
 
-    logging.error("Failed to spawn agent with current constraints.")
-    return None, None
+    state = sim.get_agent_state(agent_index)
+    state.position = np.asarray(s_anchor.position, dtype=np.float32)
+    sim.get_agent(agent_index).set_state(state, True)
+    setattr(
+        env,
+        "_last_spawn_randomization",
+        {
+            "used_tier": None,
+            "used_relaxed_best": False,
+            "same_location": True,
+            "geodesic": 0.0,
+            "euclidean": 0.0,
+        },
+    )
+    logging.warning(
+        f"Failed to find separated spawn for agent{agent_index}; falling back to anchor start."
+    )
+    print(f"[spawn-same-location] agent{agent_index} -> pos={np.asarray(s_anchor.position).tolist()}")
+    return np.asarray(s_anchor.position, dtype=np.float32), 0.0

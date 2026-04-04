@@ -1142,6 +1142,15 @@ class StopAction(SimulatorTaskAction):
 
 
 @registry.register_task_action
+class WaitAction(SimulatorTaskAction):
+    name: str = "WAIT"
+
+    def step(self, task: EmbodiedTask, *args: Any, **kwargs: Any):
+        task.is_stop_called = False  # type: ignore
+        return self._sim.get_observations_at()  # type: ignore
+
+
+@registry.register_task_action
 class LookUpAction(SimulatorTaskAction):
     def step(self, *args: Any, **kwargs: Any):
         r"""Update ``_metric``, this method is called from ``Env`` on each

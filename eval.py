@@ -158,6 +158,7 @@ class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
         config[HabitatSimActions.TURN_RIGHT_S] = habitat_sim.ActionSpec(
             "turn_right", habitat_sim.ActuationSpec(amount=self.config.TURN_ANGLE_S)
         )
+        config[HabitatSimActions.WAIT] = habitat_sim.ActionSpec("stop")
         return config
 
 
@@ -429,6 +430,7 @@ def main():
     # ------------------------------------------------------------------
     HabitatSimActions.extend_action_space("TURN_LEFT_S")
     HabitatSimActions.extend_action_space("TURN_RIGHT_S")
+    HabitatSimActions.extend_action_space("WAIT")
 
     config_env = habitat.get_config(
         config_paths=["envs/habitat/configs/" + args.task_config]
@@ -444,12 +446,14 @@ def main():
 
     # Add precise turn actions & bind action-space config
     config_env.TASK.POSSIBLE_ACTIONS = (
-        config_env.TASK.POSSIBLE_ACTIONS + ["TURN_LEFT_S", "TURN_RIGHT_S"]
+        config_env.TASK.POSSIBLE_ACTIONS + ["TURN_LEFT_S", "TURN_RIGHT_S", "WAIT"]
     )
     config_env.TASK.ACTIONS.TURN_LEFT_S = habitat.config.Config()
     config_env.TASK.ACTIONS.TURN_LEFT_S.TYPE = "TurnLeftAction_S"
     config_env.TASK.ACTIONS.TURN_RIGHT_S = habitat.config.Config()
     config_env.TASK.ACTIONS.TURN_RIGHT_S.TYPE = "TurnRightAction_S"
+    config_env.TASK.ACTIONS.WAIT = habitat.config.Config()
+    config_env.TASK.ACTIONS.WAIT.TYPE = "WaitAction"
     config_env.SIMULATOR.ACTION_SPACE_CONFIG = "PreciseTurn"
 
     config_env.freeze()
@@ -494,6 +498,7 @@ def main():
         "RIGHT": int(A.TURN_RIGHT),
         "LEFT_S": int(A.TURN_LEFT_S),
         "RIGHT_S": int(A.TURN_RIGHT_S),
+        "WAIT": int(A.WAIT),
     }
     stop_action = ACTION_SET["STOP"]
     torch_to_habitat = {
@@ -568,9 +573,27 @@ def main():
                 episode_seed=per_ep_seed,  # comment this out if you DON'T want per-episode reseeding
             )
 
+        spawn_info = getattr(env, "_last_spawn_randomization", {})
+        same_start_mode = bool(spawn_info.get("same_location", False))
+        if num_agents > 1:
+            sim_after_spawn = get_sim(env)
+            pos0 = get_agent_position(sim_after_spawn, agent_idx=0)
+            pos1 = get_agent_position(sim_after_spawn, agent_idx=1)
+            if pos0 is not None and pos1 is not None:
+                same_start_mode = same_start_mode or (
+                    float(np.linalg.norm(pos0 - pos1)) <= 0.25
+                )
+
         hidden_states: List[Any] = [None] * num_agents
         prev_actions: List[Any] = [None] * num_agents
         masks: List[torch.Tensor] = [torch.zeros((1, 1), dtype=torch.float32) for _ in range(num_agents)]
+        for policy in policies:
+            setattr(policy, "_same_start_mode", same_start_mode)
+            setattr(policy, "_same_start_warmup_steps", 15)
+            setattr(policy, "_same_start_first_split_pending", same_start_mode)
+            setattr(policy, "_same_start_partner_frontier", None)
+            setattr(policy, "_same_start_last_selected_frontier", None)
+            setattr(policy, "_same_start_split_applied", False)
 
         # Example: if you want per-episode policy state, init it here
         # my_policy_state = [None for _ in range(num_agents)]
@@ -582,6 +605,9 @@ def main():
         episode_object_found = False
         agent_object_found = [False] * num_agents
         agent_no_frontiers = [False] * num_agents
+        agent_policy_stop_called = [False] * num_agents
+        agent_geodesic_success = [False] * num_agents
+        accepted_navigate_stop_flags = [False] * num_agents
         winner_agent_idx: Optional[int] = None
         sim = get_sim(env)
         agent_episodes = [get_episode_for_agent(env, i) for i in range(num_agents)]
@@ -632,9 +658,7 @@ def main():
             success_stop_emitted = False
             for agent_idx in range(num_agents):
                 if agent_no_frontiers[agent_idx]:
-                    # Avoid STOP for inactive agents; a STOP from any one agent ends
-                    # the full episode in this Habitat task implementation.
-                    actions.append(ACTION_SET["LEFT_S"])
+                    actions.append(ACTION_SET["WAIT"])
                     prev_actions[agent_idx] = torch.tensor(
                         [[int(TorchActionIDs.TURN_LEFT.item())]], dtype=torch.long
                     )
@@ -669,33 +693,53 @@ def main():
                 distance_success = (
                     agent_distances[agent_idx] is not None
                     and float(agent_distances[agent_idx]) <= success_distance_m
-                 )
+                )
+                agent_geodesic_success[agent_idx] = distance_success
+                agent_policy_stop_called[agent_idx] = bool(
+                    isinstance(policy_info, dict) and policy_info.get("stop_called", False)
+                )
                 frontier_stop = is_stop_action and is_no_frontier_signal(
                     policies[agent_idx], action_value
                 )
                 success_stop = (
                     is_stop_action
                     and policy_mode == "navigate"
-                    and distance_success
                 )
                 if success_stop:
                     sim_action = stop_action
+                    accepted_navigate_stop_flags[agent_idx] = True
                     if winner_agent_idx is None:
                         winner_agent_idx = agent_idx
                     success_stop_emitted = True
                 elif frontier_stop:
                     agent_no_frontiers[agent_idx] = True
-                    sim_action = ACTION_SET["LEFT_S"]
+                    sim_action = ACTION_SET["WAIT"]
                 else:
-                    # Suppress non-success STOP from per-agent output, as one
-                    # raw STOP ends the full multi-agent episode.
                     if is_stop_action:
-                        sim_action = ACTION_SET["LEFT_S"]
+                        sim_action = ACTION_SET["WAIT"]
                     else:
-                        sim_action = torch_to_habitat.get(action_value, ACTION_SET["LEFT_S"])
+                        sim_action = torch_to_habitat.get(action_value, ACTION_SET["WAIT"])
                 actions.append(sim_action)
                 prev_actions[agent_idx] = torch.tensor([[action_value]], dtype=torch.long)
                 masks[agent_idx] = torch.ones_like(masks[agent_idx])
+                if (
+                    same_start_mode
+                    and num_agents == 2
+                    and agent_idx == 0
+                    and getattr(policies[0], "_same_start_first_split_pending", False)
+                ):
+                    primary_frontier = getattr(
+                        policies[0], "_same_start_last_selected_frontier", None
+                    )
+                    if primary_frontier is not None:
+                        setattr(
+                            policies[1],
+                            "_same_start_partner_frontier",
+                            np.asarray(primary_frontier, dtype=np.float32).copy(),
+                        )
+                if same_start_mode and num_agents == 2 and agent_idx == 1:
+                    if not bool(getattr(policies[1], "_same_start_first_split_pending", False)):
+                        setattr(policies[0], "_same_start_first_split_pending", False)
 
             if any(agent_object_found):
                 episode_object_found = True
@@ -709,7 +753,7 @@ def main():
                 episode_success = True
                 winning_agent = winner_agent_idx if winner_agent_idx is not None else 0
                 termination_reason = (
-                    f"success_stop_agent_{winning_agent+1}_distance<={success_distance_m:.1f}m"
+                    f"navigate_stop_agent_{winning_agent+1}"
                 )
                 break
 
@@ -726,6 +770,7 @@ def main():
 
         metrics = get_eval_metrics(env)
         spl_values = collect_metric_values(metrics, "spl")
+        native_success_values = collect_metric_values(metrics, "success")
         if any(agent_object_found):
             episode_object_found = True
         for policy in policies:
@@ -747,6 +792,7 @@ def main():
         else:
             episode_path_length = agent_path_lengths[0] if agent_path_lengths else 0.0
         episode_spl = max(spl_values) if spl_values else None
+        habitat_success_metric = max(native_success_values) if native_success_values else None
         if episode_spl is not None:
             episodes_with_spl += 1
             spl_total += float(episode_spl)
@@ -755,6 +801,9 @@ def main():
         outcome = "success" if episode_success else "failure"
         steps_to_target = episode_steps if episode_success else "NA"
         spl_str = f"{episode_spl:.3f}" if episode_spl is not None else "NA"
+        habitat_success_str = (
+            f"{habitat_success_metric:.3f}" if habitat_success_metric is not None else "NA"
+        )
         min_path_str = f"{episode_min_path_length:.3f}" if episode_min_path_length is not None else "NA"
         object_found_str = "yes" if episode_object_found else "no"
         msg = (
@@ -762,6 +811,11 @@ def main():
             f"outcome={outcome} episode_steps={episode_steps} "
             f"path_length={episode_path_length:.3f} min_path_length={min_path_str} "
             f"steps_to_target={steps_to_target} spl={spl_str} sr_pass_by_steps={sr_pass_by_steps} "
+            f"accepted_navigate_stop={accepted_navigate_stop_flags} "
+            f"policy_stop_called={agent_policy_stop_called} "
+            f"geodesic_success={agent_geodesic_success} "
+            f"habitat_success={habitat_success_str} "
+            f"same_start_mode={same_start_mode} "
             f"object_found={object_found_str} "
             f"termination={termination_reason} no_frontier_agents={sum(agent_no_frontiers)}/{num_agents} "
             f"scene={scene_id} episode_id={episode_id}"
@@ -785,6 +839,11 @@ def main():
                         "path_length",
                         "min_path_length",
                         "spl_metric",
+                        "accepted_navigate_stop",
+                        "policy_stop_called",
+                        "geodesic_success",
+                        "habitat_success_metric",
+                        "same_start_mode",
                         "object_found",
                     ]
                 )
@@ -802,6 +861,11 @@ def main():
                 f"{episode_path_length:.6f}",
                 "" if episode_min_path_length is None else f"{float(episode_min_path_length):.6f}",
                 "" if episode_spl is None else f"{float(episode_spl):.6f}",
+                "|".join(str(int(flag)) for flag in accepted_navigate_stop_flags),
+                "|".join(str(int(flag)) for flag in agent_policy_stop_called),
+                "|".join(str(int(flag)) for flag in agent_geodesic_success),
+                "" if habitat_success_metric is None else f"{float(habitat_success_metric):.6f}",
+                int(same_start_mode),
                 object_found_str,
             ]
             writer.writerow(row)
