@@ -118,6 +118,10 @@ def get_args():
                         choices=['deterministic', 'scoring'])
     parser.add_argument('--tag_freq', type=int, default=0)
     parser.add_argument('--random_sample', action='store_true', default=False) # overrides --start_episode
+    parser.add_argument('--num_shards', type=int, default=1,
+                        help='number of disjoint episode shards to split eval into')
+    parser.add_argument('--shard_index', type=int, default=0,
+                        help='0-based shard index for this eval process')
     
     # Camera, image
     parser.add_argument('--tsdf_grid_size', type=float, default=0.1)

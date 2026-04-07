@@ -20,12 +20,22 @@ import importlib
 importlib.import_module('habitat.tasks.nav.nav')
 
 repo_root = Path(__file__).resolve().parents[2]
-vlfm_root = repo_root / "vlfm"
-alt_vlfm_root = repo_root / "cr-vlfm" / "vlfm"
-for path_entry in (repo_root, vlfm_root, alt_vlfm_root):
-    entry_str = str(path_entry)
-    if entry_str not in sys.path:
-        sys.path.insert(0, entry_str)
+script_path = Path(__file__).resolve()
+path_candidates = [
+    repo_root,
+    script_path.parent,
+    script_path.parents[1],
+    script_path.parents[1] / "vlfm",
+    script_path.parents[1] / "cr-vlfm" / "vlfm",
+    script_path.parents[1] / "chrono-vlfm",
+    script_path.parents[1] / "chrono-vlfm" / "vlfm",
+    script_path.parents[1] / "chrono-vlfm" / "vlfm" / "vlfm",
+]
+for path_entry in path_candidates:
+    if path_entry.is_dir():
+        entry_str = str(path_entry)
+        if entry_str not in sys.path:
+            sys.path.insert(0, entry_str)
 
 try:
     import depth_camera_filtering  # type: ignore
@@ -158,7 +168,12 @@ class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
         config[HabitatSimActions.TURN_RIGHT_S] = habitat_sim.ActionSpec(
             "turn_right", habitat_sim.ActuationSpec(amount=self.config.TURN_ANGLE_S)
         )
-        config[HabitatSimActions.WAIT] = habitat_sim.ActionSpec("stop")
+        # In the multi-agent path Habitat calls sim.step([...]) directly, so a
+        # WAIT action must be a valid simulator motion primitive. Habitat-Sim's
+        # "stop" action is handled at the task layer and has no move_fn here.
+        config[HabitatSimActions.WAIT] = habitat_sim.ActionSpec(
+            "move_forward", habitat_sim.ActuationSpec(amount=0.0)
+        )
         return config
 
 
@@ -411,15 +426,52 @@ def update_agent_path_lengths(
 
 
 def resolve_pointnav_weights_path(repo_root: Path) -> Path:
-    """Use the DSInC PointNav checkpoint path."""
-    weights_path = repo_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth"
-    if weights_path.is_file():
-        return weights_path
+    """Resolve the PointNav checkpoint across local DSInC/chrono-vlfm layouts."""
+    mount_root = Path(__file__).resolve().parents[1]
+    candidates = [
+        mount_root / "chrono-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        mount_root / "chrono-vlfm" / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        mount_root / "chrono-vlfm" / "vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        mount_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        repo_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        repo_root.parent / "chrono-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        repo_root.parent / "chrono-vlfm" / "vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        repo_root.parent / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+    ]
+    for weights_path in candidates:
+        if weights_path.is_file():
+            return weights_path
     raise FileNotFoundError(
-        "Expected PointNav weights at:\n"
-        f"  - {weights_path}\n"
+        "Expected PointNav weights at one of:\n"
+        + "\n".join(f"  - {path}" for path in candidates)
+        + "\n"
         "File not found."
     )
+
+
+def select_episode_shard(
+    episodes: List[Any], num_shards: int, shard_index: int
+) -> tuple[List[Any], int, int]:
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}.")
+    if shard_index < 0 or shard_index >= num_shards:
+        raise ValueError(
+            f"shard_index must be in [0, {num_shards - 1}], got {shard_index}."
+        )
+    total = len(episodes)
+    if total == 0:
+        return [], 0, 0
+    if num_shards > total:
+        raise ValueError(
+            f"Cannot split {total} episodes into {num_shards} non-empty shards."
+        )
+
+    base = total // num_shards
+    remainder = total % num_shards
+    start = shard_index * base + min(shard_index, remainder)
+    shard_len = base + (1 if shard_index < remainder else 0)
+    end = start + shard_len
+    return list(episodes[start:end]), start, end
 
 
 def main():
@@ -461,7 +513,18 @@ def main():
     # Instantiate multi-agent env
     env = Multi_Agent_Env(config_env=config_env)
 
-    num_episodes = env.number_of_episodes
+    dataset_num_episodes = len(env.episodes)
+    if args.num_shards > 1:
+        shard_episodes, shard_start, shard_end = select_episode_shard(
+            env.episodes, args.num_shards, args.shard_index
+        )
+        env.episodes = shard_episodes
+        env.number_of_episodes = len(shard_episodes)
+    else:
+        shard_start = 0
+        shard_end = dataset_num_episodes
+
+    num_episodes = len(env.episodes)
     assert num_episodes > 0, "No episodes found in the dataset/split."
     num_agents = config_env.SIMULATOR.NUM_AGENTS
 
@@ -482,7 +545,18 @@ def main():
         ],
         force=True,
     )
-    start_msg = f"[multi-eval] episodes={num_episodes}, agents={num_agents}, log_file={log_file_path}"
+    if args.num_shards > 1:
+        start_msg = (
+            f"[multi-eval] shard={args.shard_index + 1}/{args.num_shards} "
+            f"episodes={num_episodes} dataset_range=[{shard_start}, {shard_end}) "
+            f"dataset_total={dataset_num_episodes} agents={num_agents} "
+            f"log_file={log_file_path}"
+        )
+    else:
+        start_msg = (
+            f"[multi-eval] episodes={num_episodes}, agents={num_agents}, "
+            f"log_file={log_file_path}"
+        )
     print(start_msg)
     logging.info(start_msg)
 
@@ -526,6 +600,7 @@ def main():
                 depth_image_shape=(args.env_frame_height, args.env_frame_width),
                 pointnav_stop_radius=0.5,
                 object_map_erosion_size=5,
+                visualize=False,
                 obstacle_map_area_threshold=1.5,
                 min_obstacle_height=0.3,
                 max_obstacle_height=0.5,

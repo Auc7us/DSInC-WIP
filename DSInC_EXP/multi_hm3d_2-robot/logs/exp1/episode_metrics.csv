@@ -674,3 +674,13 @@ episode_index,num_episodes,scene,episode_id,outcome,success_metric,sr_pass_by_st
 673,1000,data/scene_datasets/hm3d_v0.2/val/00827-BAbdmeyTvMZ/BAbdmeyTvMZ.basis.glb,19,failure,0.0,0,84,NA,0.258416,2.354641,0.000000,no
 674,1000,data/scene_datasets/hm3d_v0.2/val/00827-BAbdmeyTvMZ/BAbdmeyTvMZ.basis.glb,8,success,1.0,1,215,215,14.236554,8.858210,0.675291,yes
 675,1000,data/scene_datasets/hm3d_v0.2/val/00827-BAbdmeyTvMZ/BAbdmeyTvMZ.basis.glb,20,success,1.0,1,53,53,3.489333,1.532895,0.439309,yes
+1,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,7,success,1.0,1,31,31,0.250000,0.150263,1.000000,0|1,0|1,0|1,1.000000,0,yes
+2,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,5,success,1.0,1,94,94,3.539870,1.732889,0.489535,1|0,1|0,1|0,1.000000,0,yes
+3,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,18,success,1.0,1,31,31,0.500000,0.154702,1.000000,0|1,0|1,0|1,1.000000,0,yes
+4,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,2,success,1.0,1,105,105,5.592385,4.076299,1.000000,0|1,0|1,0|1,1.000000,0,yes
+5,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,0,success,1.0,1,28,28,0.649997,10.335870,0.000000,1|0,1|0,0|0,0.000000,0,yes
+6,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,4,success,1.0,1,95,95,6.320961,3.648699,1.000000,0|1,0|1,0|1,1.000000,0,yes
+7,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,9,success,1.0,1,81,81,4.980451,3.149605,0.632394,1|0,1|0,1|0,1.000000,0,yes
+8,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,14,success,1.0,1,117,117,7.113932,3.650858,1.000000,0|1,0|1,0|1,1.000000,0,yes
+9,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,22,success,1.0,1,65,65,5.959419,3.598130,0.603772,1|0,1|0,1|0,1.000000,0,yes
+10,1000,data/scene_datasets/hm3d_v0.2/val/00880-Nfvxx8J5NCo/Nfvxx8J5NCo.basis.glb,3,success,1.0,1,101,101,6.746012,7.045403,0.000000,0|1,0|1,0|0,0.000000,0,yes

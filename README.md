@@ -2,7 +2,15 @@
 
 ## Installation
 
-The code has been tested with Python 3.10.19, CUDA 12.1.
+The code was originally tested with Python 3.10.19, CUDA 12.1.
+For RTX 5090 / Blackwell-class GPUs, use the 5090 setup script below instead of the older CUDA 12.1 PyTorch pin.
+
+### Recommended 5090 Setup
+```
+chmod +x setup_env_5090.sh
+./setup_env_5090.sh
+```
+
 ### 0. Create Environment
 ```
 conda create -n hb python=3.10
@@ -41,7 +49,7 @@ pip install numpy==1.26.4
 mv -r multi-robot-setting/habitat enter-your-path/habitat-lab
 ``` -->
 
-- Install [pytorch](https://pytorch.org/) according to your system configuration. The code is tested on torch v2.5.1, torchvision 0.20.1.
+- Install [pytorch](https://pytorch.org/) according to your system configuration. The code was previously tested on torch v2.5.1, torchvision 0.20.1, but that CUDA 12.1 stack is not suitable for an RTX 5090.
 ```
 pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
 ``` 
@@ -96,6 +104,7 @@ cd ../chrono-vlfm/vlfm/
 conda activate cr_vlfm
 ./scripts/launch_vlm_servers.sh 
 ```
+Use the patched `chrono-vlfm` workspace you already updated for your 5090 setup rather than a fresh unmodified clone.
 - In the current temrinal
 ### Eval 2-robot on HM3D_v0.2: 
 ```
