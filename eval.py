@@ -3,6 +3,7 @@ import sys
 import time
 import csv
 import logging
+import hashlib
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -474,6 +475,13 @@ def select_episode_shard(
     return list(episodes[start:end]), start, end
 
 
+def make_stable_episode_seed(global_seed: int, scene_id: str, episode_id: str) -> int:
+    key = f"{scene_id}::{episode_id}".encode("utf-8")
+    digest = hashlib.blake2b(key, digest_size=4).digest()
+    episode_hash = int.from_bytes(digest, byteorder="little", signed=False)
+    return (int(global_seed) ^ episode_hash) & 0xFFFFFFFF
+
+
 def main():
     args = get_args()
 
@@ -628,14 +636,17 @@ def main():
         os.environ["VLFM_EPISODE_NUM"] = str(ep + 1)
         obs = env.reset()
         scene_id, episode_id = get_scene_and_episode(env)
+        comms_manager.reset()
         obs_list = ensure_agent_obs_list(obs)
         reset_metrics = get_eval_metrics(env)
         min_path_values = collect_metric_values(reset_metrics, "distance_to_goal")
         episode_min_path_length = max(min_path_values) if min_path_values else None
 
-        # derive a per-episode seed from your global seed (for reproducible variety)
+        # Derive a deterministic per-episode seed from the scene+episode id.
+        # Python's built-in hash() is process-randomized, which makes split and
+        # non-split runs disagree on agent spawn randomization.
         global_seed = int(config_env.SEED)
-        per_ep_seed = (global_seed ^ (hash(episode_id) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        per_ep_seed = make_stable_episode_seed(global_seed, str(scene_id), str(episode_id))
 
         if num_agents > 1:
             randomize_agent_after_reset(
