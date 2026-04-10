@@ -118,10 +118,18 @@ def get_args():
                         choices=['deterministic', 'scoring'])
     parser.add_argument('--tag_freq', type=int, default=0)
     parser.add_argument('--random_sample', action='store_true', default=False) # overrides --start_episode
+    parser.add_argument('--episode_manifest', type=str, default="",
+                        help='optional JSON manifest of exact (scene_id, episode_id) pairs to evaluate before sharding')
     parser.add_argument('--num_shards', type=int, default=1,
                         help='number of disjoint episode shards to split eval into')
     parser.add_argument('--shard_index', type=int, default=0,
                         help='0-based shard index for this eval process')
+    parser.add_argument('--no_comm', action='store_true', default=False,
+                        help='disable inter-robot communication/collaboration during eval')
+    parser.add_argument('--comm_fuse_window', type=int, default=8,
+                        help='number of consecutive fused observations to accumulate before sharing features')
+    parser.add_argument('--comm_novelty_threshold', type=float, default=0.85,
+                        help='peer-feature cosine similarity threshold above which a view is treated as non-novel')
     
     # Camera, image
     parser.add_argument('--tsdf_grid_size', type=float, default=0.1)

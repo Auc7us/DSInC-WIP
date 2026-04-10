@@ -7,7 +7,16 @@ SIMULATOR:
   TILT_ANGLE_S: 10
   ACTION_SPACE_CONFIG: "v1"
   NUM_AGENTS: 3
+  AGENTS: ["AGENT_0", "AGENT_1", "AGENT_2"]
   AGENT_0:
+    SENSORS: ['RGB_SENSOR', 'DEPTH_SENSOR', 'SEMANTIC_SENSOR']
+    HEIGHT: 0.88
+    RADIUS: 0.18
+  AGENT_1:
+    SENSORS: ['RGB_SENSOR', 'DEPTH_SENSOR', 'SEMANTIC_SENSOR']
+    HEIGHT: 0.88
+    RADIUS: 0.18
+  AGENT_2:
     SENSORS: ['RGB_SENSOR', 'DEPTH_SENSOR', 'SEMANTIC_SENSOR']
     HEIGHT: 0.88
     RADIUS: 0.18
@@ -46,6 +55,5 @@ TASK:
 DATASET:
   TYPE: ObjectNav-v1
   SPLIT: val
-  DATA_PATH: "data/datasets/objectnav_hm3d_v2/{split}/{split}.json.gz"
+  DATA_PATH: "data/objectnav_hm3d_v2/{split}/{split}.json.gz"
   SCENES_DIR: "data/scene_datasets"
-

@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import csv
+import json
 import logging
 import hashlib
 import warnings
@@ -158,6 +159,21 @@ from utils.spawn_additional_agent import (
     randomize_agent_after_reset,
     get_scene_and_episode,
 )
+
+
+class NoOpFeatureExchangeManager:
+    def register_agent(self, agent_id: int):
+        pass
+
+    def push(self, sender_id: int, feat):
+        pass
+
+    def retrieve(self, receiver_id: int):
+        return []
+
+    def reset(self):
+        pass
+
 
 @habitat.registry.register_action_space_configuration
 class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
@@ -475,6 +491,83 @@ def select_episode_shard(
     return list(episodes[start:end]), start, end
 
 
+def resolve_manifest_path(manifest_arg: str) -> Path:
+    manifest_path = Path(manifest_arg)
+    if manifest_path.is_absolute():
+        return manifest_path
+    candidates = [
+        Path.cwd() / manifest_path,
+        script_path.parent / manifest_path,
+        repo_root / manifest_path,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
+def load_episode_manifest(manifest_path: Path) -> List[tuple[str, str]]:
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Episode manifest not found: {manifest_path}")
+    with manifest_path.open("r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, list):
+        raise ValueError(
+            f"Episode manifest must be a JSON list of objects with scene_id/episode_id: {manifest_path}"
+        )
+
+    manifest_entries: List[tuple[str, str]] = []
+    seen = set()
+    for idx, entry in enumerate(payload):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest entry #{idx} is not an object: {entry!r}")
+        scene_id = entry.get("scene_id")
+        episode_id = entry.get("episode_id")
+        if not isinstance(scene_id, str) or not isinstance(episode_id, str):
+            raise ValueError(
+                f"Manifest entry #{idx} must contain string scene_id and episode_id fields."
+            )
+        key = (scene_id, episode_id)
+        if key in seen:
+            raise ValueError(
+                f"Duplicate manifest entry for scene_id={scene_id!r}, episode_id={episode_id!r}."
+            )
+        seen.add(key)
+        manifest_entries.append(key)
+    return manifest_entries
+
+
+def filter_episodes_by_manifest(
+    episodes: List[Any], manifest_entries: List[tuple[str, str]]
+) -> List[Any]:
+    episode_lookup: Dict[tuple[str, str], Any] = {}
+    for episode in episodes:
+        key = (
+            str(getattr(episode, "scene_id", "")),
+            str(getattr(episode, "episode_id", "")),
+        )
+        if key in episode_lookup:
+            raise ValueError(
+                "Dataset contains duplicate episode keys for "
+                f"scene_id={key[0]!r}, episode_id={key[1]!r}."
+            )
+        episode_lookup[key] = episode
+
+    missing = [key for key in manifest_entries if key not in episode_lookup]
+    if missing:
+        details = "\n".join(
+            f"  - scene_id={scene_id}, episode_id={episode_id}"
+            for scene_id, episode_id in missing[:20]
+        )
+        if len(missing) > 20:
+            details += f"\n  ... and {len(missing) - 20} more"
+        raise ValueError(
+            f"Episode manifest references {len(missing)} entries not found in dataset:\n{details}"
+        )
+
+    return [episode_lookup[key] for key in manifest_entries]
+
+
 def make_stable_episode_seed(global_seed: int, scene_id: str, episode_id: str) -> int:
     key = f"{scene_id}::{episode_id}".encode("utf-8")
     digest = hashlib.blake2b(key, digest_size=4).digest()
@@ -498,7 +591,11 @@ def main():
     config_env.defrost()
 
     agent_sensors = ["RGB_SENSOR", "DEPTH_SENSOR", "SEMANTIC_SENSOR"]
-    config_env.SIMULATOR.AGENT_0.SENSORS = agent_sensors
+    simulator_agent_names = list(
+        getattr(config_env.SIMULATOR, "AGENTS", ["AGENT_0"])
+    )
+    for agent_name in simulator_agent_names:
+        getattr(config_env.SIMULATOR, agent_name).SENSORS = agent_sensors
     config_env.SIMULATOR.SEMANTIC_SENSOR.WIDTH = args.env_frame_width
     config_env.SIMULATOR.SEMANTIC_SENSOR.HEIGHT = args.env_frame_height
     config_env.SIMULATOR.SEMANTIC_SENSOR.HFOV = args.hfov
@@ -522,6 +619,13 @@ def main():
     env = Multi_Agent_Env(config_env=config_env)
 
     dataset_num_episodes = len(env.episodes)
+    manifest_path: Optional[Path] = None
+    if args.episode_manifest:
+        manifest_path = resolve_manifest_path(args.episode_manifest)
+        manifest_entries = load_episode_manifest(manifest_path)
+        env.episodes = filter_episodes_by_manifest(env.episodes, manifest_entries)
+        env.number_of_episodes = len(env.episodes)
+    selected_dataset_num_episodes = len(env.episodes)
     if args.num_shards > 1:
         shard_episodes, shard_start, shard_end = select_episode_shard(
             env.episodes, args.num_shards, args.shard_index
@@ -530,7 +634,7 @@ def main():
         env.number_of_episodes = len(shard_episodes)
     else:
         shard_start = 0
-        shard_end = dataset_num_episodes
+        shard_end = selected_dataset_num_episodes
 
     num_episodes = len(env.episodes)
     assert num_episodes > 0, "No episodes found in the dataset/split."
@@ -556,17 +660,34 @@ def main():
     if args.num_shards > 1:
         start_msg = (
             f"[multi-eval] shard={args.shard_index + 1}/{args.num_shards} "
-            f"episodes={num_episodes} dataset_range=[{shard_start}, {shard_end}) "
+            f"episodes={num_episodes} selected_range=[{shard_start}, {shard_end}) "
             f"dataset_total={dataset_num_episodes} agents={num_agents} "
+            f"comms={not args.no_comm} "
+            f"selected_total={selected_dataset_num_episodes} "
+            f"manifest={manifest_path if manifest_path else 'none'} "
+            f"comm_fuse_window={args.comm_fuse_window} "
+            f"comm_novelty_threshold={args.comm_novelty_threshold:.3f} "
             f"log_file={log_file_path}"
         )
     else:
         start_msg = (
             f"[multi-eval] episodes={num_episodes}, agents={num_agents}, "
+            f"comms={not args.no_comm}, "
+            f"dataset_total={dataset_num_episodes}, "
+            f"manifest={manifest_path if manifest_path else 'none'}, "
+            f"comm_fuse_window={args.comm_fuse_window}, "
+            f"comm_novelty_threshold={args.comm_novelty_threshold:.3f}, "
             f"log_file={log_file_path}"
         )
     print(start_msg)
     logging.info(start_msg)
+    if manifest_path is not None:
+        filter_msg = (
+            f"[multi-eval] filtered episodes via manifest={manifest_path} "
+            f"from dataset_total={dataset_num_episodes} down to selected={selected_dataset_num_episodes}"
+        )
+        print(filter_msg)
+        logging.info(filter_msg)
 
     # ------------------------------------------------------------------
     # Action helpers: map names -> enum ids (for your policy convenience)
@@ -590,8 +711,13 @@ def main():
         int(TorchActionIDs.TURN_RIGHT.item()): ACTION_SET["RIGHT"],
     }
 
-    # Instantiate DSInC policies (one per agent) with shared feature exchange
-    comms_manager = FusedFeatureExchangeManager()
+    # Keep communication enabled by default so existing commands still behave the same.
+    comms_enabled = not args.no_comm
+    comms_manager = (
+        FusedFeatureExchangeManager()
+        if comms_enabled
+        else NoOpFeatureExchangeManager()
+    )
     policy_weights_path = resolve_pointnav_weights_path(repo_root)
     policies: List[HabitatDSInCPolicy] = []
     for agent_idx in range(num_agents):
@@ -620,6 +746,8 @@ def main():
                 agent_radius=0.15,
                 robot_id=agent_idx + 1,
                 comms_manager=comms_manager,
+                comm_fuse_window=args.comm_fuse_window,
+                comm_novelty_threshold=args.comm_novelty_threshold,
             )
         )
 
@@ -649,19 +777,26 @@ def main():
         per_ep_seed = make_stable_episode_seed(global_seed, str(scene_id), str(episode_id))
 
         if num_agents > 1:
-            randomize_agent_after_reset(
-                env,
-                agent_index=1,
-                anchor_agent_index=0,
-                min_geodesic=7.0,
-                same_floor_eps=0.35,
-                max_tries=15,
-                episode_seed=per_ep_seed,  # comment this out if you DON'T want per-episode reseeding
-            )
+            for agent_idx in range(1, num_agents):
+                spawn_seed = make_stable_episode_seed(
+                    global_seed,
+                    str(scene_id),
+                    f"{episode_id}::spawn:{agent_idx}",
+                )
+                randomize_agent_after_reset(
+                    env,
+                    agent_index=agent_idx,
+                    anchor_agent_index=0,
+                    min_geodesic=7.0,
+                    same_floor_eps=0.35,
+                    max_tries=15,
+                    episode_seed=spawn_seed,
+                )
 
-        spawn_info = getattr(env, "_last_spawn_randomization", {})
-        same_start_mode = bool(spawn_info.get("same_location", False))
-        if num_agents > 1:
+        same_start_mode = False
+        if num_agents == 2:
+            spawn_info = getattr(env, "_last_spawn_randomization", {})
+            same_start_mode = bool(spawn_info.get("same_location", False))
             sim_after_spawn = get_sim(env)
             pos0 = get_agent_position(sim_after_spawn, agent_idx=0)
             pos1 = get_agent_position(sim_after_spawn, agent_idx=1)
@@ -809,7 +944,8 @@ def main():
                 prev_actions[agent_idx] = torch.tensor([[action_value]], dtype=torch.long)
                 masks[agent_idx] = torch.ones_like(masks[agent_idx])
                 if (
-                    same_start_mode
+                    comms_enabled
+                    and same_start_mode
                     and num_agents == 2
                     and agent_idx == 0
                     and getattr(policies[0], "_same_start_first_split_pending", False)
@@ -823,7 +959,12 @@ def main():
                             "_same_start_partner_frontier",
                             np.asarray(primary_frontier, dtype=np.float32).copy(),
                         )
-                if same_start_mode and num_agents == 2 and agent_idx == 1:
+                if (
+                    comms_enabled
+                    and same_start_mode
+                    and num_agents == 2
+                    and agent_idx == 1
+                ):
                     if not bool(getattr(policies[1], "_same_start_first_split_pending", False)):
                         setattr(policies[0], "_same_start_first_split_pending", False)
 
