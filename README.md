@@ -1,112 +1,106 @@
 # DSInC
 
-## Installation
-
-The code was originally tested with Python 3.10.19, CUDA 12.1.
-For RTX 5090 / Blackwell-class GPUs, use the 5090 setup script below instead of the older CUDA 12.1 PyTorch pin.
-
-### Recommended 5090 Setup
-```
-chmod +x setup_env_5090.sh
-./setup_env_5090.sh
-```
-
-### 0. Create Environment
-```
-conda create -n hb python=3.10
-conda activate hb
-cd ..
-```
-
-### 1. Installing Dependencies
-- We use adjusted versions of [habitat-sim](https://github.com/facebookresearch/habitat-sim) and [habitat-lab](https://github.com/facebookresearch/habitat-lab) as specified below.
-
-- Install habitat-sim:
-```
-git clone https://github.com/facebookresearch/habitat-sim.git
-cd habitat-sim; git checkout tags/challenge-2022; 
-pip install -r requirements.txt; 
-python setup.py install --headless
-cd ..
-```
-
-- Install habitat-lab:
-```
-git clone https://github.com/facebookresearch/habitat-lab.git
-cd habitat-lab; git checkout tags/challenge-2022; 
-pip install -e .
-cd ..
-```
-<!-- 
-- Downgrade numpy to 1.26.4
-```
-pip install numpy==1.26.4
-``` -->
-
-<!-- Back to the current repo, and replace the habitat folder in habitat-lab repo for the multi-robot setting: 
-
-```
-mv -r multi-robot-setting/habitat enter-your-path/habitat-lab
-``` -->
-
-- Install [pytorch](https://pytorch.org/) according to your system configuration. The code was previously tested on torch v2.5.1, torchvision 0.20.1, but that CUDA 12.1 stack is not suitable for an RTX 5090.
-```
-pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
-``` 
-
-- Install [detectron2](https://github.com/facebookresearch/detectron2/) according to your system configuration.
-```
-python -m pip install 'git+https://github.com/facebookresearch/detectron2.git'
-```
-
-### 2. Download HM3D_v0.2 and MP3D datasets
-
-#### Habitat Matterport
-Download [HM3D_v0.2](https://aihabitat.org/datasets/hm3d/) and [MP3D](https://niessner.github.io/Matterport/) datasets using the download utility and [instructions](https://github.com/facebookresearch/habitat-sim/blob/main/DATASETS.md).
-
 ## Setup
-Install other requirements:
+
+From the repo root:
 ```
-cd DSInC/
-pip install -r requirements.txt
-conda install requests
-conda install flask
-conda install -c conda-forge hydra-core=1.3.2
-conda install matplotlib
-conda install numpy=1.26.4
+./setup_env_5090.sh          # creates conda env: hb
+./setup_vlfm_server_env.sh   # creates conda env: cr_vlfm, downloads model weights
 ```
 
-### Setting up datasets
-The code requires the datasets in a `data` folder in the following format (same as habitat-lab):
+Data goes under `data/`:
 ```
-MCoCoNav/
-  data/
-    scene_datasets/
-        hm3d_v0.2/
-            val/
-            hm3d_annotated_basis.scene_dataset_config.json
-            hm3d_annotated_val_basis.scene_dataset_config.json
-        mp3d/
-    matterport_category_mappings.tsv
-    object_norm_inv_perplexity.npy
-    versioned_data
-    objectgoal_hm3d_v2/
-        train/
-        val/
-        val_mini/
+data/
+  scene_datasets/hm3d_v0.2/
+  objectnav_hm3d_v2/val/
 ```
 
-## Evaluation
-### Start the VLM server:
-- In a new terminal 
+## Start the model servers
+
+In a separate terminal:
 ```
-cd ../chrono-vlfm/vlfm/
+cd third_party/vlfm
 conda activate cr_vlfm
-./scripts/launch_vlm_servers.sh 
+./scripts/launch_vlm_servers.sh
 ```
-Use the patched `chrono-vlfm` workspace you already updated for your 5090 setup rather than a fresh unmodified clone.
-- In the current temrinal
-### Eval 2-robot on HM3D_v0.2: 
+
+## Run
+
+All runs are launched from the repo root with `./run_eval_headless.sh`.
+
+### 2 agents, with communication
 ```
-python eval.py -d ./DSInC_EXP/multi_hm3d_2-robot/  --num_agents 2 --task_config tasks/multi_objectnav_hm3d_2agent.yaml
+./run_eval_headless.sh \
+  -d ./DSInC_EXP/<run_name> \
+  --exp_name eval_s0 \
+  --task_config tasks/multi_objectnav_hm3d_2agent.yaml \
+  --seed 1 \
+  --num_agents 2 \
+  --comm_schedule fixed \
+  --comm_fuse_window 8 \
+  --comm_fusion_mode cosine \
+  --comm_fusion_mu 0.8642911314964294 \
+  --comm_fusion_beta 0.08554711937904358 \
+  --comm_novelty_threshold 0.85 \
+  --comm_novelty_beta 0.003 \
+  --comm_redundancy_patience 5 \
+  --comm_same_start_post_init_steps 15 \
+  --comm_frontier_coordination on \
+  --comm_frontier_conflict_radius 2.0 \
+  --comm_frontier_cost_weight 0.1 \
+  --comm_frontier_coverage_weight 0.5 \
+  --comm_frontier_claim_ttl 5 \
+  --comm_novelty_gate on \
+  --comm_independence_progress_m 1.5 \
+  --comm_independence_views 5 \
+  --spawn_max_separation_m 2.0 \
+  --comm_packet_drop_prob 0.0 \
+  --goal_distance_axes xz
 ```
+
+### 2 agents, no communication
+Same command as above, with these flags added at the end:
+```
+  --no_comm \
+  --comm_frontier_coordination off \
+  --comm_novelty_gate off
+```
+
+### Optional flags
+```
+--comm_descriptor eigenplaces    # default: blip2
+--comm_packet_drop_prob 0.33     # drop rate for comm packets
+--comm_fusion_mode mean          # or: latest, cosine
+```
+With `--comm_descriptor eigenplaces`, also use:
+```
+--comm_fusion_mu 0.7314023971557617 \
+--comm_fusion_beta 0.10041782259941101 \
+--comm_novelty_threshold 0.66
+```
+and set `TORCH_HOME=<repo>/data/torch_hub` before launching.
+
+## Shards
+
+Split the episodes across N processes. Run one command per shard, each with its own `--exp_name`:
+```
+--num_shards 8 --shard_index 0 --exp_name eval_s0
+--num_shards 8 --shard_index 1 --exp_name eval_s1
+...
+--num_shards 8 --shard_index 7 --exp_name eval_s7
+```
+
+## Resume
+
+Rerun the same shard command with the next episode number (episodes already in that shard's `episode_metrics.csv` + 1):
+```
+--resume_episode_index <n>
+```
+
+## Results
+
+```
+python compute_sr_spl.py --logs-dir ./DSInC_EXP/<run_name>/logs
+```
+
+Per-episode results: `DSInC_EXP/<run_name>/logs/eval_s*/episode_metrics.csv`

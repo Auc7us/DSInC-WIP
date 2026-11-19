@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""
-Export a Habitat-style PointNav checkpoint to a plain state_dict checkpoint.
-
-This is intended for using newer Habitat checkpoints with the DSInC non-habitat
-PointNav loader.
-"""
 
 from __future__ import annotations
 
@@ -18,15 +12,11 @@ import torch
 
 
 def _bootstrap_sys_path() -> None:
-    """
-    Ensure local repo modules (notably `vlfm`) are importable for checkpoint unpickling.
-    """
     script_path = Path(__file__).resolve()
-    repo_root = script_path.parents[3]  # .../chrono-vlfm
+    repo_root = script_path.parents[1]
     candidates = [
         repo_root,
-        repo_root / "cr-vlfm" / "vlfm",
-        repo_root / "base-vlfm",
+        repo_root / "third_party" / "vlfm",
     ]
     for candidate in candidates:
         if candidate.is_dir():
@@ -139,8 +129,8 @@ def main() -> None:
         if exc.name == "vlfm":
             raise ModuleNotFoundError(
                 "Could not import `vlfm` while loading checkpoint. "
-                "Run from the repo with PYTHONPATH including `cr-vlfm/vlfm`, e.g.\n"
-                "  PYTHONPATH=~/mountdir/chrono-vlfm/cr-vlfm/vlfm:$PYTHONPATH "
+                "Run from the repo with PYTHONPATH including `third_party/vlfm`, e.g.\n"
+                "  PYTHONPATH=./third_party/vlfm:$PYTHONPATH "
                 "python utils/export_pointnav_state_dict.py --input ... --output ..."
             ) from exc
         raise

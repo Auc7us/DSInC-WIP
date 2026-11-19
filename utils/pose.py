@@ -2,9 +2,6 @@ import numpy as np
 
 
 def get_l2_distance(x1, x2, y1, y2):
-    """
-    Computes the L2 distance between two points.
-    """
     return ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5
 
 

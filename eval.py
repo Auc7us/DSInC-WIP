@@ -13,25 +13,17 @@ import numpy as np
 import torch
 import types
 
-# Import action classes to register them - must happen before habitat is imported
-# Add multi-robot-setting to path and import the nav module
 multi_robot_path = os.path.join(os.path.dirname(__file__), 'multi-robot-setting')
 sys.path.insert(0, multi_robot_path)
-# Import the module to trigger the @registry.register_task_action decorators
 import importlib
 importlib.import_module('habitat.tasks.nav.nav')
 
-repo_root = Path(__file__).resolve().parents[2]
 script_path = Path(__file__).resolve()
+repo_root = script_path.parent
+vendored_vlfm_root = repo_root / "third_party" / "vlfm"
 path_candidates = [
     repo_root,
-    script_path.parent,
-    script_path.parents[1],
-    script_path.parents[1] / "vlfm",
-    script_path.parents[1] / "cr-vlfm" / "vlfm",
-    script_path.parents[1] / "chrono-vlfm",
-    script_path.parents[1] / "chrono-vlfm" / "vlfm",
-    script_path.parents[1] / "chrono-vlfm" / "vlfm" / "vlfm",
+    vendored_vlfm_root,
 ]
 for path_entry in path_candidates:
     if path_entry.is_dir():
@@ -58,9 +50,6 @@ except ImportError:  # pragma: no cover - runtime fallback
         RuntimeWarning,
     )
 
-# Import frontier_exploration submodules individually so that a failure in
-# base_explorer (which may depend on full Habitat) does not clobber the
-# working frontier_detection / fog_of_war modules with no-op stubs.
 try:
     from frontier_exploration.frontier_detection import detect_frontier_waypoints as _fe_check  # type: ignore  # noqa: F401
     from frontier_exploration.utils.fog_of_war import reveal_fog_of_war as _fow_check  # type: ignore  # noqa: F401
@@ -144,8 +133,14 @@ from habitat.sims.habitat_simulator.actions import (
 
 from envs.habitat.multi_agent_env_vlm import Multi_Agent_Env
 from arguments import get_args
+from utils.grid_overlap import GRID_FIELDS, GridOverlapLogger
+from utils.evaluation_seed import seed_generators
 
 from vlfm.chrono_env.communication_manager import FusedFeatureExchangeManager
+from vlfm.chrono_env.frontier_coordination import (
+    FrontierCoordinator,
+    NoOpFrontierCoordinator,
+)
 from vlfm.policy.chrono_policy_DSInC import (
     ChronoITMPolicyV2,
     TorchActionIDs,
@@ -161,18 +156,6 @@ from utils.spawn_additional_agent import (
 )
 
 
-class NoOpFeatureExchangeManager:
-    def register_agent(self, agent_id: int):
-        pass
-
-    def push(self, sender_id: int, feat):
-        pass
-
-    def retrieve(self, receiver_id: int):
-        return []
-
-    def reset(self):
-        pass
 
 
 @habitat.registry.register_action_space_configuration
@@ -185,9 +168,6 @@ class PreciseTurn(HabitatSimV1ActionSpaceConfiguration):
         config[HabitatSimActions.TURN_RIGHT_S] = habitat_sim.ActionSpec(
             "turn_right", habitat_sim.ActuationSpec(amount=self.config.TURN_ANGLE_S)
         )
-        # In the multi-agent path Habitat calls sim.step([...]) directly, so a
-        # WAIT action must be a valid simulator motion primitive. Habitat-Sim's
-        # "stop" action is handled at the task layer and has no move_fn here.
         config[HabitatSimActions.WAIT] = habitat_sim.ActionSpec(
             "move_forward", habitat_sim.ActuationSpec(amount=0.0)
         )
@@ -261,6 +241,26 @@ def extract_goal_view_points(env: Any, agent_idx: int) -> List[np.ndarray]:
     return points
 
 
+def extract_goal_centers(env: Any, agent_idx: int) -> List[np.ndarray]:
+    episode = get_episode_for_agent(env, agent_idx)
+    if episode is None:
+        return []
+    centers: List[np.ndarray] = []
+    goals = getattr(episode, "goals", None)
+    if isinstance(goals, (list, tuple)):
+        for goal in goals:
+            position = getattr(goal, "position", None)
+            if position is None:
+                continue
+            center = np.asarray(position, dtype=np.float32).reshape(-1)
+            if center.size < 3:
+                continue
+            center = center[:3]
+            if np.all(np.isfinite(center)):
+                centers.append(center)
+    return centers
+
+
 def ensure_agent_obs_list(obs: Any) -> List[Dict[str, Any]]:
     if isinstance(obs, dict):
         agent_keys = [k for k in obs.keys() if isinstance(k, str) and k.startswith("agent_")]
@@ -270,6 +270,24 @@ def ensure_agent_obs_list(obs: Any) -> List[Dict[str, Any]]:
     if isinstance(obs, (list, tuple)):
         return list(obs)
     return [obs]
+
+
+def refresh_agent_observations(env: Any, num_agents: int) -> List[Dict[str, Any]]:
+    """Rebuild per-agent observations from the current sim state (same path as task.reset)."""
+    base = getattr(env, "_env", env)
+    sim = get_sim(env)
+    task = base.task
+    episode = base.current_episode
+    sim_obs = [sim.get_sensor_observations(agent_ids=i) for i in range(num_agents)]
+    sim._prev_sim_obs = sim_obs
+    observations = [sim._sensor_suite.get_observations(sim_obs[i]) for i in range(num_agents)]
+    for i in range(num_agents):
+        observations[i].update(
+            task.sensor_suite.get_observations(
+                observations=observations[i], episode=episode, agent_id=i, task=task
+            )
+        )
+    return observations
 
 
 def prepare_policy_obs(
@@ -291,9 +309,6 @@ def prepare_policy_obs(
     depth_np = np.asarray(depth, dtype=np.float32)
     if depth_np.ndim == 3 and depth_np.shape[-1] == 1:
         depth_np = depth_np[..., 0]
-    # Habitat's depth sensor already normalizes to [0, 1] when
-    # NORMALIZE_DEPTH=True (the default).  Only clean up NaN/inf values;
-    # do NOT re-normalize or the signal collapses to near-zero.
     depth_norm = np.nan_to_num(depth_np, nan=1.0, posinf=1.0)
     depth_norm = np.clip(depth_norm, 0.0, 1.0)
 
@@ -301,17 +316,9 @@ def prepare_policy_obs(
     if gps is None:
         raise KeyError("GPS sensor missing from observation.")
     gps_np = np.asarray(gps, dtype=np.float32).reshape(-1)
-    # Habitat's 2D EpisodicGPSSensor returns (forward, right) in the episode
-    # start frame.  The VLFM policy (written for Chrono) expects (forward, LEFT)
-    # so that atan2(y, x) is consistent with the compass convention (positive =
-    # turned left / CCW).  We negate the second component to convert.
-    # Ref: DSInC agents do the same: curr_sim_pose = [gps[0], -gps[1], compass[0]]
     if gps_np.size == 3:
-        # 3D GPS: [X_start(right), Y_start(up), Z_start(backward)]
-        # → (forward, left) = (-Z_start, -X_start)
         gps_xy = np.array([-gps_np[2], -gps_np[0]], dtype=np.float32)
     else:
-        # 2D GPS: [forward, right] → negate right to get left
         if gps_np.size < 2:
             gps_np = np.pad(gps_np, (0, 2 - gps_np.size), mode="constant")
         gps_xy = np.array([gps_np[0], -gps_np[1]], dtype=np.float32)
@@ -400,6 +407,52 @@ def get_agent_position(sim: Any, agent_idx: int = 0) -> Any:
     return None
 
 
+def compute_geodesic_distance(
+    sim: Any,
+    position_a: Any,
+    goal_positions: List[np.ndarray],
+    episode: Any,
+) -> Optional[float]:
+    if sim is None or position_a is None or len(goal_positions) == 0:
+        return None
+    try:
+        source = np.asarray(position_a, dtype=np.float32).reshape(-1)
+    except Exception:
+        return None
+    if source.size < 3:
+        return None
+    source = source[:3]
+    sanitized_goals: List[np.ndarray] = []
+    for goal_position in goal_positions:
+        try:
+            goal = np.asarray(goal_position, dtype=np.float32).reshape(-1)
+        except Exception:
+            continue
+        if goal.size < 3:
+            continue
+        goal = goal[:3]
+        if np.all(np.isfinite(goal)):
+            sanitized_goals.append(goal)
+    if len(sanitized_goals) == 0:
+        return None
+    try:
+        dist = sim.geodesic_distance(source, sanitized_goals, episode)
+    except Exception:
+        try:
+            dist = sim.geodesic_distance(source, sanitized_goals)
+        except Exception:
+            return None
+    dist_f = float(dist)
+    if not np.isfinite(dist_f):
+        return None
+    return dist_f
+
+
+def fmt_agent_floats(values: List[Optional[float]]) -> str:
+    """Per-agent values as 'a|b' (empty field for None)."""
+    return "|".join("" if v is None else f"{float(v):.6f}" for v in values)
+
+
 def compute_agent_goal_distance(
     sim: Any,
     agent_idx: int,
@@ -415,17 +468,120 @@ def compute_agent_goal_distance(
             curr_pos = sim.agents[agent_idx].get_state().position
         except Exception:
             return None
-    try:
-        dist = sim.geodesic_distance(curr_pos, goal_view_points, episode)
-    except Exception:
-        try:
-            dist = sim.geodesic_distance(curr_pos, goal_view_points)
-        except Exception:
-            return None
-    dist_f = float(dist)
-    if not np.isfinite(dist_f):
+    return compute_geodesic_distance(sim, curr_pos, goal_view_points, episode)
+
+
+def precompute_agent_start_geodesics(
+    sim: Any,
+    start_positions: List[Optional[np.ndarray]],
+    goal_centers: List[np.ndarray],
+    episode: Any,
+) -> List[List[Optional[float]]]:
+    geodesics: List[List[Optional[float]]] = []
+    for start_position in start_positions:
+        row: List[Optional[float]] = []
+        for goal_center in goal_centers:
+            row.append(
+                compute_geodesic_distance(
+                    sim,
+                    start_position,
+                    [goal_center],
+                    episode,
+                )
+            )
+        geodesics.append(row)
+    return geodesics
+
+
+# Habitat world positions are [x, y_up, z]. "xy" (legacy default) compares x and
+# height and ignores z; "xz" is the intended ground-plane distance.
+GOAL_DISTANCE_AXES = {"xy": (0, 1), "xz": (0, 2)}
+
+
+def compute_xy_distance_to_goal_center(
+    agent_position: Any,
+    goal_center: Any,
+    axes: tuple = GOAL_DISTANCE_AXES["xy"],
+) -> Optional[float]:
+    if agent_position is None or goal_center is None:
         return None
-    return dist_f
+    try:
+        agent = np.asarray(agent_position, dtype=np.float32).reshape(-1)
+        goal = np.asarray(goal_center, dtype=np.float32).reshape(-1)
+    except Exception:
+        return None
+    if agent.size <= max(axes) or goal.size <= max(axes):
+        return None
+    delta_xy = agent[list(axes)] - goal[list(axes)]
+    dist_multi_robot = float(np.linalg.norm(delta_xy))
+    dist = dist_multi_robot/3
+    if not np.isfinite(dist):
+        return None
+    return dist
+
+
+def match_nearest_goal_center_xy(
+    agent_position: Any,
+    goal_centers: List[np.ndarray],
+    axes: tuple = GOAL_DISTANCE_AXES["xy"],
+) -> Optional[tuple[int, np.ndarray, float]]:
+    best_idx: Optional[int] = None
+    best_center: Optional[np.ndarray] = None
+    best_distance: Optional[float] = None
+    for idx, goal_center in enumerate(goal_centers):
+        dist = compute_xy_distance_to_goal_center(agent_position, goal_center, axes)
+        if dist is None:
+            continue
+        if best_distance is None or dist < best_distance:
+            best_idx = idx
+            best_center = np.asarray(goal_center, dtype=np.float32)
+            best_distance = dist
+    if best_idx is None or best_center is None or best_distance is None:
+        return None
+    return best_idx, best_center, best_distance
+
+
+def get_precomputed_goal_geodesic(
+    agent_goal_geodesics: List[Optional[float]],
+    goal_idx: Optional[int],
+) -> Optional[float]:
+    if goal_idx is None or goal_idx < 0 or goal_idx >= len(agent_goal_geodesics):
+        return None
+    value = agent_goal_geodesics[goal_idx]
+    if value is None:
+        return None
+    value_f = float(value)
+    if not np.isfinite(value_f):
+        return None
+    return value_f
+
+
+def compute_event_spl(
+    success_value: int,
+    min_path_length: Optional[float],
+    path_length: Optional[float],
+) -> float:
+    if success_value <= 0:
+        return 0.0
+    if min_path_length is None or path_length is None or path_length <= 0.0:
+        return 0.0
+    min_path_length = float(min_path_length)
+    path_length = float(path_length)
+    if min_path_length <= 0.0:
+        return 0.0
+    return min_path_length / max(path_length, min_path_length)
+
+
+def format_optional_float(value: Optional[float]) -> str:
+    if value is None:
+        return "NA"
+    return f"{float(value):.3f}"
+
+
+def format_optional_int(value: Optional[int]) -> str:
+    if value is None:
+        return "NA"
+    return str(int(value))
 
 
 def update_agent_path_lengths(
@@ -443,17 +599,9 @@ def update_agent_path_lengths(
 
 
 def resolve_pointnav_weights_path(repo_root: Path) -> Path:
-    """Resolve the PointNav checkpoint across local DSInC/chrono-vlfm layouts."""
-    mount_root = Path(__file__).resolve().parents[1]
     candidates = [
-        mount_root / "chrono-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        mount_root / "chrono-vlfm" / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        mount_root / "chrono-vlfm" / "vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        mount_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        repo_root / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        repo_root.parent / "chrono-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        repo_root.parent / "chrono-vlfm" / "vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
-        repo_root.parent / "cr-vlfm" / "vlfm" / "data" / "pointnav_weights.pth",
+        repo_root / "third_party" / "vlfm" / "data" / "cvt_pointnav_weights.pth",
+        repo_root / "third_party" / "vlfm" / "data" / "pointnav_weights.pth",
     ]
     for weights_path in candidates:
         if weights_path.is_file():
@@ -462,7 +610,7 @@ def resolve_pointnav_weights_path(repo_root: Path) -> Path:
         "Expected PointNav weights at one of:\n"
         + "\n".join(f"  - {path}" for path in candidates)
         + "\n"
-        "File not found."
+        "File not found. Place pointnav_weights.pth in third_party/vlfm/data/."
     )
 
 
@@ -577,10 +725,14 @@ def make_stable_episode_seed(global_seed: int, scene_id: str, episode_id: str) -
 
 def main():
     args = get_args()
+    seed_generators(args.seed)
+    habitat_success_distance_xy_m = float(args.success_dist)
+    if not np.isfinite(habitat_success_distance_xy_m) or habitat_success_distance_xy_m <= 0.0:
+        raise ValueError(
+            "--success_dist must be a positive finite Habitat XY success threshold, "
+            f"got {args.success_dist!r}."
+        )
 
-    # ------------------------------------------------------------------
-    # Config / Env setup 
-    # ------------------------------------------------------------------
     HabitatSimActions.extend_action_space("TURN_LEFT_S")
     HabitatSimActions.extend_action_space("TURN_RIGHT_S")
     HabitatSimActions.extend_action_space("WAIT")
@@ -589,6 +741,7 @@ def main():
         config_paths=["envs/habitat/configs/" + args.task_config]
     )
     config_env.defrost()
+    config_env.SEED = int(args.seed)
 
     agent_sensors = ["RGB_SENSOR", "DEPTH_SENSOR", "SEMANTIC_SENSOR"]
     simulator_agent_names = list(
@@ -601,7 +754,6 @@ def main():
     config_env.SIMULATOR.SEMANTIC_SENSOR.HFOV = args.hfov
     config_env.SIMULATOR.SEMANTIC_SENSOR.POSITION = [0, args.camera_height, 0]
 
-    # Add precise turn actions & bind action-space config
     config_env.TASK.POSSIBLE_ACTIONS = (
         config_env.TASK.POSSIBLE_ACTIONS + ["TURN_LEFT_S", "TURN_RIGHT_S", "WAIT"]
     )
@@ -615,8 +767,8 @@ def main():
 
     config_env.freeze()
 
-    # Instantiate multi-agent env
     env = Multi_Agent_Env(config_env=config_env)
+    env.seed(int(args.seed))
 
     dataset_num_episodes = len(env.episodes)
     manifest_path: Optional[Path] = None
@@ -636,17 +788,33 @@ def main():
         shard_start = 0
         shard_end = selected_dataset_num_episodes
 
-    num_episodes = len(env.episodes)
-    assert num_episodes > 0, "No episodes found in the dataset/split."
-    num_agents = config_env.SIMULATOR.NUM_AGENTS
+    total_selected_episodes = len(env.episodes)
+    resume_episode_index = int(args.resume_episode_index)
+    if resume_episode_index < 1 or resume_episode_index > total_selected_episodes + 1:
+        raise ValueError(
+            "resume_episode_index must be in "
+            f"[1, {total_selected_episodes + 1}], got {resume_episode_index}."
+        )
+    resume_episode_offset = resume_episode_index - 1
+    if resume_episode_offset > 0:
+        env.episodes = list(env.episodes[resume_episode_offset:])
+        env.number_of_episodes = len(env.episodes)
 
-    # ------------------------------------------------------------------
-    # Logging
-    # ------------------------------------------------------------------
+    num_episodes = len(env.episodes)
+    assert num_episodes > 0, (
+        "No episodes found in the dataset/split after applying resume_episode_index."
+    )
+    num_agents = config_env.SIMULATOR.NUM_AGENTS
+    if num_agents < 2:
+        raise ValueError(f"DSInC eval requires at least 2 agents, got {num_agents}")
+    if args.log_grid_overlap and num_agents != 2:
+        raise ValueError('--log_grid_overlap requires the two-agent task configuration')
+
     log_dir = f"{args.dump_location}/logs/{args.exp_name}/"
     os.makedirs(log_dir, exist_ok=True)
     log_file_path = os.path.join(log_dir, "output.log")
     episode_csv_path = os.path.join(log_dir, "episode_metrics.csv")
+    overlap_logger = GridOverlapLogger(log_dir, args.grid_overlap_cell_size) if args.log_grid_overlap else None
     csv_header_written = os.path.exists(episode_csv_path) and os.path.getsize(episode_csv_path) > 0
     logging.basicConfig(
         level=logging.INFO,
@@ -661,9 +829,10 @@ def main():
         start_msg = (
             f"[multi-eval] shard={args.shard_index + 1}/{args.num_shards} "
             f"episodes={num_episodes} selected_range=[{shard_start}, {shard_end}) "
+            f"resume_episode_index={resume_episode_index} "
             f"dataset_total={dataset_num_episodes} agents={num_agents} "
-            f"comms={not args.no_comm} "
             f"selected_total={selected_dataset_num_episodes} "
+            f"shard_total={total_selected_episodes} "
             f"manifest={manifest_path if manifest_path else 'none'} "
             f"comm_fuse_window={args.comm_fuse_window} "
             f"comm_novelty_threshold={args.comm_novelty_threshold:.3f} "
@@ -672,13 +841,34 @@ def main():
     else:
         start_msg = (
             f"[multi-eval] episodes={num_episodes}, agents={num_agents}, "
-            f"comms={not args.no_comm}, "
+            f"resume_episode_index={resume_episode_index}, "
             f"dataset_total={dataset_num_episodes}, "
+            f"selected_total={total_selected_episodes}, "
             f"manifest={manifest_path if manifest_path else 'none'}, "
             f"comm_fuse_window={args.comm_fuse_window}, "
             f"comm_novelty_threshold={args.comm_novelty_threshold:.3f}, "
             f"log_file={log_file_path}"
         )
+    start_msg += (
+        f" seed={args.seed} habitat_seed={config_env.SEED} log_grid_overlap={args.log_grid_overlap}"
+        f" grid_overlap_cell_size={args.grid_overlap_cell_size}"
+        f" comm_schedule={args.comm_schedule} comm_fusion_mode={args.comm_fusion_mode}"
+        f" comm_fusion_mu={args.comm_fusion_mu} comm_fusion_beta={args.comm_fusion_beta}"
+        f" comm_packet_drop_prob={args.comm_packet_drop_prob}"
+        f" comm_novelty_beta={args.comm_novelty_beta}"
+        f" comm_redundancy_patience={args.comm_redundancy_patience}"
+        f" comm_same_start_post_init_steps={args.comm_same_start_post_init_steps}"
+        f" comm_embedding_log_dir={args.comm_embedding_log_dir or 'none'}"
+        f" comm_frontier_coordination={args.comm_frontier_coordination}"
+        f" comm_frontier_conflict_radius={args.comm_frontier_conflict_radius}"
+        f" comm_frontier_cost_weight={args.comm_frontier_cost_weight}"
+        f" comm_frontier_coverage_weight={args.comm_frontier_coverage_weight}"
+        f" comm_frontier_claim_ttl={args.comm_frontier_claim_ttl}"
+        f" comm_novelty_gate={args.comm_novelty_gate}"
+        f" comm_independence_progress_m={args.comm_independence_progress_m}"
+        f" comm_independence_views={args.comm_independence_views}"
+        f" spawn_max_separation_m={args.spawn_max_separation_m}"
+    )
     print(start_msg)
     logging.info(start_msg)
     if manifest_path is not None:
@@ -689,11 +879,7 @@ def main():
         print(filter_msg)
         logging.info(filter_msg)
 
-    # ------------------------------------------------------------------
-    # Action helpers: map names -> enum ids (for your policy convenience)
-    # ------------------------------------------------------------------
     A = HabitatSimActions
-    # Typical discrete set; add/remove as your policy needs
     ACTION_SET = {
         "STOP": int(A.STOP),
         "FORWARD": int(A.MOVE_FORWARD),
@@ -711,12 +897,40 @@ def main():
         int(TorchActionIDs.TURN_RIGHT.item()): ACTION_SET["RIGHT"],
     }
 
-    # Keep communication enabled by default so existing commands still behave the same.
+    spawn_separation_cap = float(args.spawn_max_separation_m)
+    logging.info(
+        "[spawn] agent 2 capped within %.2fm geodesic of agent 1",
+        spawn_separation_cap,
+    )
     comms_enabled = not args.no_comm
-    comms_manager = (
-        FusedFeatureExchangeManager()
-        if comms_enabled
-        else NoOpFeatureExchangeManager()
+    comms_manager = FusedFeatureExchangeManager(
+        drop_probability=args.comm_packet_drop_prob if comms_enabled else 1.0,
+        seed=args.seed,
+    )
+    frontier_coordination_enabled = comms_enabled and args.comm_frontier_coordination == 'on'
+    frontier_coordinator = (
+        FrontierCoordinator(
+            conflict_radius=args.comm_frontier_conflict_radius,
+            claim_ttl_steps=args.comm_frontier_claim_ttl,
+        )
+        if frontier_coordination_enabled
+        else NoOpFrontierCoordinator()
+    )
+    novelty_gate_enabled = (
+        args.comm_novelty_gate == 'on' and frontier_coordination_enabled
+    )
+    if args.comm_novelty_gate == 'on' and not frontier_coordination_enabled:
+        logging.warning(
+            "[novelty-gate] disabled: --comm_novelty_gate needs "
+            "--comm_frontier_coordination on to observe peer assignments"
+        )
+    logging.info(
+        "[frontier-coord] enabled=%s conflict_radius=%.2f cost_weight=%.3f "
+        "coverage_weight=%.3f claim_ttl=%s novelty_gate=%s progress_m=%.2f views=%s",
+        frontier_coordination_enabled, args.comm_frontier_conflict_radius,
+        args.comm_frontier_cost_weight, args.comm_frontier_coverage_weight,
+        args.comm_frontier_claim_ttl, novelty_gate_enabled,
+        args.comm_independence_progress_m, args.comm_independence_views,
     )
     policy_weights_path = resolve_pointnav_weights_path(repo_root)
     policies: List[HabitatDSInCPolicy] = []
@@ -731,8 +945,14 @@ def main():
                 text_prompt="Seems like there is a target_object ahead.",
                 use_max_confidence=False,
                 pointnav_policy_path=str(policy_weights_path),
-                depth_image_shape=(args.env_frame_height, args.env_frame_width),
+                depth_image_shape=tuple(args.pointnav_depth_hw),
                 pointnav_stop_radius=0.5,
+                pointnav_stop_enable_radius=1.0,
+                pointnav_stop_consecutive_required=3,
+                pointnav_stop_close_tracking_radius=2.0,
+                pointnav_stop_overshoot_radius=3.0,
+                pointnav_stagnation_radius=3.0,
+                pointnav_stagnation_steps=10,
                 object_map_erosion_size=5,
                 visualize=False,
                 obstacle_map_area_threshold=1.5,
@@ -746,52 +966,76 @@ def main():
                 agent_radius=0.15,
                 robot_id=agent_idx + 1,
                 comms_manager=comms_manager,
+                comm_feature_fifo_size=args.max_episode_length,
                 comm_fuse_window=args.comm_fuse_window,
                 comm_novelty_threshold=args.comm_novelty_threshold,
+                comm_novelty_beta=args.comm_novelty_beta,
+                comm_schedule=args.comm_schedule,
+                comm_fusion_mode=args.comm_fusion_mode,
+                comm_fusion_mu=args.comm_fusion_mu,
+                comm_fusion_beta=args.comm_fusion_beta,
+                comm_redundancy_patience=args.comm_redundancy_patience,
+                comm_embedding_log_dir=args.comm_embedding_log_dir,
+                frontier_coordinator=frontier_coordinator,
+                comm_frontier_coordination=frontier_coordination_enabled,
+                comm_frontier_conflict_radius=args.comm_frontier_conflict_radius,
+                comm_frontier_cost_weight=args.comm_frontier_cost_weight,
+                comm_frontier_coverage_weight=args.comm_frontier_coverage_weight,
+                comm_novelty_gate=novelty_gate_enabled,
+                comm_independence_progress_m=args.comm_independence_progress_m,
+                comm_independence_views=args.comm_independence_views,
+                comm_descriptor=args.comm_descriptor,
             )
         )
 
-    # ------------------------------------------------------------------
-    # Minimal eval loop (plug your policy where indicated)
-    # ------------------------------------------------------------------
     t0 = time.time()
     steps_total = 0
     episodes_success = 0
     episodes_with_spl = 0
     spl_total = 0.0
+    habitat_successes = 0
+    habitat_spl_total = 0.0
+    mcoconav_successes = 0
+    mcoconav_spl_total = 0.0
 
     for ep in range(num_episodes):
-        os.environ["VLFM_EPISODE_NUM"] = str(ep + 1)
+        display_episode_index = resume_episode_offset + ep + 1
+        os.environ["VLFM_EPISODE_NUM"] = str(display_episode_index)
         obs = env.reset()
         scene_id, episode_id = get_scene_and_episode(env)
-        comms_manager.reset()
+        frontier_coordinator.reset()
         obs_list = ensure_agent_obs_list(obs)
         reset_metrics = get_eval_metrics(env)
         min_path_values = collect_metric_values(reset_metrics, "distance_to_goal")
         episode_min_path_length = max(min_path_values) if min_path_values else None
 
-        # Derive a deterministic per-episode seed from the scene+episode id.
-        # Python's built-in hash() is process-randomized, which makes split and
-        # non-split runs disagree on agent spawn randomization.
         global_seed = int(config_env.SEED)
         per_ep_seed = make_stable_episode_seed(global_seed, str(scene_id), str(episode_id))
+        seed_generators(per_ep_seed)
+        comms_manager.reset(seed=per_ep_seed)
+        logging.info("[episode-seed] episode=%s run_seed=%s episode_seed=%s", display_episode_index, args.seed, per_ep_seed)
+        if overlap_logger is not None:
+            overlap_logger.start_episode(args.seed, display_episode_index, scene_id, episode_id)
 
+        for agent_idx in range(1, num_agents):
+            spawn_seed = make_stable_episode_seed(
+                global_seed,
+                str(scene_id),
+                f"{episode_id}::spawn:{agent_idx}",
+            )
+            randomize_agent_after_reset(
+                env,
+                agent_index=agent_idx,
+                anchor_agent_index=0,
+                same_floor_eps=0.35,
+                max_tries=15,
+                episode_seed=spawn_seed,
+                max_separation=spawn_separation_cap,
+            )
         if num_agents > 1:
-            for agent_idx in range(1, num_agents):
-                spawn_seed = make_stable_episode_seed(
-                    global_seed,
-                    str(scene_id),
-                    f"{episode_id}::spawn:{agent_idx}",
-                )
-                randomize_agent_after_reset(
-                    env,
-                    agent_index=agent_idx,
-                    anchor_agent_index=0,
-                    min_geodesic=7.0,
-                    same_floor_eps=0.35,
-                    max_tries=15,
-                    episode_seed=spawn_seed,
-                )
+            # env.reset() rendered the spawned agents at habitat's pre-spawn pose;
+            # re-take observations so step 0 sees the actual spawn pose.
+            obs_list = refresh_agent_observations(env, num_agents)
 
         same_start_mode = False
         if num_agents == 2:
@@ -810,14 +1054,12 @@ def main():
         masks: List[torch.Tensor] = [torch.zeros((1, 1), dtype=torch.float32) for _ in range(num_agents)]
         for policy in policies:
             setattr(policy, "_same_start_mode", same_start_mode)
-            setattr(policy, "_same_start_warmup_steps", 15)
+            setattr(policy, "_same_start_post_init_steps", args.comm_same_start_post_init_steps)
             setattr(policy, "_same_start_first_split_pending", same_start_mode)
             setattr(policy, "_same_start_partner_frontier", None)
             setattr(policy, "_same_start_last_selected_frontier", None)
             setattr(policy, "_same_start_split_applied", False)
 
-        # Example: if you want per-episode policy state, init it here
-        # my_policy_state = [None for _ in range(num_agents)]
         log_spawn_states(env, logging)
         episode_steps = 0
         episode_success = False
@@ -833,6 +1075,7 @@ def main():
         sim = get_sim(env)
         agent_episodes = [get_episode_for_agent(env, i) for i in range(num_agents)]
         agent_goal_view_points = [extract_goal_view_points(env, i) for i in range(num_agents)]
+        agent_goal_centers = [extract_goal_centers(env, i) for i in range(num_agents)]
         agent_start_distances = [
             compute_agent_goal_distance(
                 sim,
@@ -847,8 +1090,41 @@ def main():
             if valid_start_distances:
                 episode_min_path_length = max(valid_start_distances)
         agent_path_lengths = [0.0] * num_agents
+        # Geodesic distance (to nearest goal view point, same as Habitat DISTANCE_TO_GOAL)
+        # at the moment each agent issues its navigate STOP; lets native SR/SPL be
+        # recomputed offline at any success distance.
+        agent_stop_distances: List[Optional[float]] = [None] * num_agents
         agent_prev_positions = [get_agent_position(sim, agent_idx=i) for i in range(num_agents)]
+        agent_start_goal_geodesics: List[List[Optional[float]]] = []
+        for agent_idx in range(num_agents):
+            geodesic_rows = precompute_agent_start_geodesics(
+                sim,
+                [agent_prev_positions[agent_idx]],
+                agent_goal_centers[agent_idx],
+                agent_episodes[agent_idx],
+            )
+            if geodesic_rows:
+                agent_start_goal_geodesics.append(geodesic_rows[0])
+            else:
+                agent_start_goal_geodesics.append(
+                    [None] * len(agent_goal_centers[agent_idx])
+                )
+        habitat_success = 0
+        habitat_spl = 0.0
+        habitat_stop_distance_xy: Optional[float] = None
+        habitat_success_agent: Optional[int] = None
+        habitat_success_step: Optional[int] = None
+        habitat_path_length: Optional[float] = None
+        habitat_min_path_length: Optional[float] = None
+        mcoconav_success = 0
+        mcoconav_spl = 0.0
+        mcoconav_find_agent: Optional[int] = None
+        mcoconav_find_step: Optional[int] = None
+        mcoconav_path_length: Optional[float] = None
+        mcoconav_min_path_length: Optional[float] = None
+        mcoconav_frozen = False
         while True:
+            agent_positions = [get_agent_position(sim, agent_idx=i) for i in range(num_agents)]
             agent_distances = [
                 compute_agent_goal_distance(
                     sim,
@@ -868,9 +1144,7 @@ def main():
                 termination_reason = "env_episode_over"
                 break
 
-            # ---- Build one action per agent ----
             actions: List[int] = []
-            # Ensure we have observations for all agents to avoid crossing logic
             if len(obs_list) < num_agents:
                 print(f"WARNING: Expected {num_agents} obs but got {len(obs_list)}. Duplicating last obs.")
                 while len(obs_list) < num_agents:
@@ -896,13 +1170,35 @@ def main():
                         masks[agent_idx],
                     )
                 policy_info = getattr(policies[agent_idx], "_policy_info", {})
-                if isinstance(policy_info, dict) and bool(policy_info.get("target_detected", False)):
-                    agent_object_found[agent_idx] = True
                 policy_mode = (
                     str(policy_info.get("mode", "")).lower()
                     if isinstance(policy_info, dict)
                     else ""
                 )
+                if isinstance(policy_info, dict) and bool(policy_info.get("target_detected", False)):
+                    agent_object_found[agent_idx] = True
+                    if not mcoconav_frozen and policy_mode != "initialize":
+                        matched_goal = match_nearest_goal_center_xy(
+                            agent_positions[agent_idx],
+                            agent_goal_centers[agent_idx],
+                            GOAL_DISTANCE_AXES[args.goal_distance_axes],
+                        )
+                        mcoconav_success = 1
+                        mcoconav_find_agent = agent_idx + 1
+                        mcoconav_find_step = episode_steps
+                        mcoconav_path_length = float(agent_path_lengths[agent_idx])
+                        if matched_goal is not None:
+                            matched_goal_idx, _, _ = matched_goal
+                            mcoconav_min_path_length = get_precomputed_goal_geodesic(
+                                agent_start_goal_geodesics[agent_idx],
+                                matched_goal_idx,
+                            )
+                        mcoconav_spl = compute_event_spl(
+                            mcoconav_success,
+                            mcoconav_min_path_length,
+                            mcoconav_path_length,
+                        )
+                        mcoconav_frozen = True
                 action_flat = torch.as_tensor(action_tensor).view(-1)
                 if action_flat.numel() != 1:
                     raise ValueError(
@@ -929,6 +1225,7 @@ def main():
                 if success_stop:
                     sim_action = stop_action
                     accepted_navigate_stop_flags[agent_idx] = True
+                    agent_stop_distances[agent_idx] = agent_distances[agent_idx]
                     if winner_agent_idx is None:
                         winner_agent_idx = agent_idx
                     success_stop_emitted = True
@@ -968,6 +1265,9 @@ def main():
                     if not bool(getattr(policies[1], "_same_start_first_split_pending", False)):
                         setattr(policies[0], "_same_start_first_split_pending", False)
 
+            if overlap_logger is not None:
+                overlap_logger.observe(policies, agent_episodes, episode_steps)
+
             if any(agent_object_found):
                 episode_object_found = True
 
@@ -979,6 +1279,29 @@ def main():
                 update_agent_path_lengths(sim, agent_prev_positions, agent_path_lengths)
                 episode_success = True
                 winning_agent = winner_agent_idx if winner_agent_idx is not None else 0
+                matched_goal = match_nearest_goal_center_xy(
+                    agent_prev_positions[winning_agent],
+                    agent_goal_centers[winning_agent],
+                    GOAL_DISTANCE_AXES[args.goal_distance_axes],
+                )
+                if matched_goal is not None:
+                    matched_goal_idx, _, matched_goal_dist_xy = matched_goal
+                    matched_goal_dist_xy = matched_goal_dist_xy
+                    habitat_stop_distance_xy = matched_goal_dist_xy
+                    if matched_goal_dist_xy <= habitat_success_distance_xy_m:
+                        habitat_success = 1
+                        habitat_success_agent = winning_agent + 1
+                        habitat_success_step = episode_steps
+                        habitat_path_length = float(agent_path_lengths[winning_agent])
+                        habitat_min_path_length = get_precomputed_goal_geodesic(
+                            agent_start_goal_geodesics[winning_agent],
+                            matched_goal_idx,
+                        )
+                        habitat_spl = compute_event_spl(
+                            habitat_success,
+                            habitat_min_path_length,
+                            habitat_path_length,
+                        )
                 termination_reason = (
                     f"navigate_stop_agent_{winning_agent+1}"
                 )
@@ -988,7 +1311,6 @@ def main():
                 termination_reason = "all_agents_no_frontier"
                 break
 
-            # Step the env for all agents at once
             obs = env.step(actions)
             obs_list = ensure_agent_obs_list(obs)
             steps_total += 1
@@ -1011,6 +1333,10 @@ def main():
                 continue
         if episode_success:
             episodes_success += 1
+        habitat_successes += habitat_success
+        habitat_spl_total += habitat_spl
+        mcoconav_successes += mcoconav_success
+        mcoconav_spl_total += mcoconav_spl
         if winner_agent_idx is not None:
             episode_path_length = agent_path_lengths[winner_agent_idx]
             winner_min_path = agent_start_distances[winner_agent_idx]
@@ -1033,8 +1359,10 @@ def main():
         )
         min_path_str = f"{episode_min_path_length:.3f}" if episode_min_path_length is not None else "NA"
         object_found_str = "yes" if episode_object_found else "no"
+        no_frontier_agents = sum(agent_no_frontiers)
+        comm_stats = comms_manager.stats()
         msg = (
-            f"[episode {ep+1}/{num_episodes}] "
+            f"[episode {display_episode_index}/{total_selected_episodes}] "
             f"outcome={outcome} episode_steps={episode_steps} "
             f"path_length={episode_path_length:.3f} min_path_length={min_path_str} "
             f"steps_to_target={steps_to_target} spl={spl_str} sr_pass_by_steps={sr_pass_by_steps} "
@@ -1044,7 +1372,23 @@ def main():
             f"habitat_success={habitat_success_str} "
             f"same_start_mode={same_start_mode} "
             f"object_found={object_found_str} "
-            f"termination={termination_reason} no_frontier_agents={sum(agent_no_frontiers)}/{num_agents} "
+            f"termination={termination_reason} no_frontier_agents={no_frontier_agents}/{num_agents} "
+            f"habitat_explicit_success={habitat_success} "
+            f"habitat_explicit_spl={habitat_spl:.3f} "
+            f"habitat_stop_distance_xy={format_optional_float(habitat_stop_distance_xy)} "
+            f"habitat_success_agent={format_optional_int(habitat_success_agent)} "
+            f"habitat_success_step={format_optional_int(habitat_success_step)} "
+            f"habitat_path_length={format_optional_float(habitat_path_length)} "
+            f"habitat_min_path_length={format_optional_float(habitat_min_path_length)} "
+            f"mcoconav_success={mcoconav_success} "
+            f"mcoconav_spl={mcoconav_spl:.3f} "
+            f"mcoconav_find_agent={format_optional_int(mcoconav_find_agent)} "
+            f"mcoconav_find_step={format_optional_int(mcoconav_find_step)} "
+            f"mcoconav_path_length={format_optional_float(mcoconav_path_length)} "
+            f"mcoconav_min_path_length={format_optional_float(mcoconav_min_path_length)} "
+            f"comm_packets_attempted={comm_stats['attempted']} "
+            f"comm_packets_dropped={comm_stats['dropped']} "
+            f"comm_packet_deliveries={comm_stats['deliveries']} "
             f"scene={scene_id} episode_id={episode_id}"
         )
         print(msg)
@@ -1072,12 +1416,36 @@ def main():
                         "habitat_success_metric",
                         "same_start_mode",
                         "object_found",
-                    ]
+                        "habitat_success",
+                        "habitat_spl",
+                        "habitat_stop_distance_xy",
+                        "habitat_success_agent",
+                        "habitat_success_step",
+                        "habitat_path_length",
+                        "habitat_min_path_length",
+                        "mcoconav_success",
+                        "mcoconav_spl",
+                        "mcoconav_find_agent",
+                        "mcoconav_find_step",
+                        "mcoconav_path_length",
+                        "mcoconav_min_path_length",
+                        "termination_reason",
+                        "no_frontier_agents",
+                        "run_seed",
+                        "episode_seed",
+                        "comm_packets_attempted",
+                        "comm_packets_dropped",
+                        "comm_packet_deliveries",
+                        "native_stop_dist",
+                        "native_final_dist",
+                        "native_start_dist",
+                        "native_path_length",
+                    ] + (GRID_FIELDS if overlap_logger is not None else [])
                 )
                 csv_header_written = True
             row = [
-                ep + 1,
-                num_episodes,
+                display_episode_index,
+                total_selected_episodes,
                 scene_id,
                 episode_id,
                 outcome,
@@ -1094,16 +1462,47 @@ def main():
                 "" if habitat_success_metric is None else f"{float(habitat_success_metric):.6f}",
                 int(same_start_mode),
                 object_found_str,
+                int(habitat_success),
+                f"{habitat_spl:.6f}",
+                "" if habitat_stop_distance_xy is None else f"{float(habitat_stop_distance_xy):.6f}",
+                "" if habitat_success_agent is None else str(int(habitat_success_agent)),
+                "" if habitat_success_step is None else str(int(habitat_success_step)),
+                "" if habitat_path_length is None else f"{float(habitat_path_length):.6f}",
+                "" if habitat_min_path_length is None else f"{float(habitat_min_path_length):.6f}",
+                int(mcoconav_success),
+                f"{mcoconav_spl:.6f}",
+                "" if mcoconav_find_agent is None else str(int(mcoconav_find_agent)),
+                "" if mcoconav_find_step is None else str(int(mcoconav_find_step)),
+                "" if mcoconav_path_length is None else f"{float(mcoconav_path_length):.6f}",
+                "" if mcoconav_min_path_length is None else f"{float(mcoconav_min_path_length):.6f}",
+                termination_reason,
+                no_frontier_agents,
+                args.seed,
+                per_ep_seed,
+                comm_stats["attempted"],
+                comm_stats["dropped"],
+                comm_stats["deliveries"],
+                fmt_agent_floats(agent_stop_distances),
+                fmt_agent_floats(agent_distances),
+                fmt_agent_floats(agent_start_distances),
+                fmt_agent_floats(agent_path_lengths),
             ]
+            if overlap_logger is not None:
+                row.extend(overlap_logger.latest[field] for field in GRID_FIELDS)
             writer.writerow(row)
 
-    # Done
     dt = time.time() - t0
     sr = episodes_success / max(num_episodes, 1)
     avg_spl = spl_total / max(episodes_with_spl, 1)
+    habitat_sr = habitat_successes / max(num_episodes, 1)
+    habitat_avg_spl = habitat_spl_total / max(num_episodes, 1)
+    mcoconav_sr = mcoconav_successes / max(num_episodes, 1)
+    mcoconav_avg_spl = mcoconav_spl_total / max(num_episodes, 1)
     summary = (
         f"[multi-eval] Done in {dt:.1f}s, FPS ~ {steps_total/max(dt,1e-6):.2f} "
-        f"SR={sr:.3f} avg_SPL={avg_spl:.3f}"
+        f"SR={sr:.3f} avg_SPL={avg_spl:.3f} "
+        f"Habitat_SR={habitat_sr:.3f} Habitat_SPL={habitat_avg_spl:.3f} "
+        f"MCoCoNav_SR={mcoconav_sr:.3f} MCoCoNav_SPL={mcoconav_avg_spl:.3f}"
     )
     print(summary)
     logging.info(summary)
@@ -1111,5 +1510,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-#new

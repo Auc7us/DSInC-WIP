@@ -1,28 +1,4 @@
 #!/usr/bin/env python3
-"""Compute merged Habitat and MCoCoNav SR/SPL for shard CSVs.
-
-By default this script reads shard outputs under:
-  chrono-docker/mountdir/DSInC-WIP/MCoCoNav_EXP/logs/
-
-Specifically it looks for:
-  - eval_s*/episode_metrics.csv
-  - eval_s*_no_comm/episode_metrics.csv
-
-This lets shard directories like ``eval_s0`` and ``eval_s1`` be merged into a
-single ``comm`` result, and ``eval_s0_no_comm`` + ``eval_s1_no_comm`` into a
-single ``no_comm`` result.
-
-For each episode this script computes:
-  - Habitat success rate
-  - Habitat SPL
-  - MCoCoNav success rate
-  - MCoCoNav SPL
-
-SPL is computed as ``min_path_length / path_length`` when that metric marks the
-episode as successful, otherwise 0.0.
-
-You can also pass explicit CSV paths.
-"""
 
 from __future__ import annotations
 
@@ -34,7 +10,7 @@ from typing import Iterable
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_LOGS_DIR = SCRIPT_DIR / "MCoCoNav_EXP" / "logs"
+DEFAULT_LOGS_DIR = SCRIPT_DIR / "DSInC_EXP" / "multi_hm3d_2-robot" / "logs"
 COMM_SHARD_DIR_RE = re.compile(r"eval_s\d+$")
 NO_COMM_SHARD_DIR_RE = re.compile(r"eval_s\d+_no_comm$")
 
@@ -122,12 +98,35 @@ def parse_float(value: str) -> float | None:
         return None
 
 
+def first_success_value(row: dict[str, str], keys: list[str]) -> float:
+    for key in keys:
+        if key in row:
+            raw_value = row.get(key, "")
+            if str(raw_value).strip():
+                return parse_success_flag(raw_value)
+    return 0.0
+
+
+def first_float_value(row: dict[str, str], keys: list[str]) -> float | None:
+    for key in keys:
+        if key in row:
+            value = parse_float(row.get(key, ""))
+            if value is not None:
+                return value
+    return None
+
+
 def compute_episode_spl(success_value: float, min_path_length: float | None, path_length: float | None) -> float:
     if success_value <= 0.0:
         return 0.0
-    if min_path_length is None or path_length is None or path_length <= 0.0:
+    if (
+        min_path_length is None
+        or path_length is None
+        or min_path_length <= 0.0
+        or path_length <= 0.0
+    ):
         return 0.0
-    return min_path_length / path_length
+    return min_path_length / max(path_length, min_path_length)
 
 
 def compute_metrics(paths: list[Path]) -> dict[str, dict[str, float]]:
@@ -162,23 +161,31 @@ def compute_metrics(paths: list[Path]) -> dict[str, dict[str, float]]:
 
             for row in reader:
                 row_count += 1
-                mcoconav_success_value = parse_success_flag(
-                    row.get("MCoCoNav SR", row.get("success_metric", ""))
+                mcoconav_success_value = first_success_value(
+                    row,
+                    ["mcoconav_success", "MCoCoNav SR", "success_metric"],
                 )
-                habitat_success_value = parse_success_flag(
-                    row.get("habitat success", row.get("habitat_success_metric", ""))
+                habitat_success_value = first_success_value(
+                    row,
+                    ["habitat_success", "habitat success", "habitat_success_metric"],
                 )
-                min_path_length = parse_float(row.get("min_path_length", ""))
-                path_length = parse_float(row.get("path_length", ""))
+                habitat_spl_value = first_float_value(row, ["habitat_spl"])
+                mcoconav_spl_value = first_float_value(row, ["mcoconav_spl"])
+                min_path_length = first_float_value(row, ["min_path_length"])
+                path_length = first_float_value(row, ["path_length"])
 
                 mcoconav_success_sum += mcoconav_success_value
                 habitat_success_sum += habitat_success_value
-                mcoconav_spl_sum += compute_episode_spl(
-                    mcoconav_success_value, min_path_length, path_length
-                )
-                habitat_spl_sum += compute_episode_spl(
-                    habitat_success_value, min_path_length, path_length
-                )
+                if mcoconav_spl_value is None:
+                    mcoconav_spl_value = compute_episode_spl(
+                        mcoconav_success_value, min_path_length, path_length
+                    )
+                if habitat_spl_value is None:
+                    habitat_spl_value = compute_episode_spl(
+                        habitat_success_value, min_path_length, path_length
+                    )
+                mcoconav_spl_sum += min(max(mcoconav_spl_value, 0.0), 1.0)
+                habitat_spl_sum += min(max(habitat_spl_value, 0.0), 1.0)
 
         metrics[group]["files"] += 1
         metrics[group]["episodes"] += row_count

@@ -8,7 +8,6 @@ import habitat_sim
 
 
 def get_sim(env):
-    """Return the habitat-sim Simulator handle from a possibly-wrapped env."""
     base = getattr(env, "_env", env)
     sim = getattr(base, "sim", None) or getattr(base, "_sim", None)
     if sim is None:
@@ -25,17 +24,12 @@ def get_scene_and_episode(env) -> Tuple[str, str]:
 
 
 def maybe_reseed_sim(sim, seed: Optional[int]) -> None:
-    """
-    Reseed sim's internal RNG if the build exposes sim.seed(int).
-    If not available, silently no-op.
-    """
     if seed is None:
         return
     if hasattr(sim, "seed"):
         try:
             sim.seed(int(seed))
         except Exception:
-            # Some builds might expose pathfinder.seed instead
             pf = getattr(sim, "pathfinder", None)
             if pf is not None and hasattr(pf, "seed"):
                 pf.seed(int(seed))
@@ -58,19 +52,17 @@ def _as_wxyz_vec1d(rot) -> np.ndarray:
     if arr.size == 4:
         arr /= max(np.linalg.norm(arr), 1e-12)
         return arr.astype(np.float32)
-    return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)  # identity fallback
-
+    return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
 
 def randomize_agent_after_reset(
     env,
     agent_index: int = 1,
     anchor_agent_index: int = 0,
-    min_geodesic: float = 15.0,
-    min_euclidean: float = 7.0,
     same_floor_eps: float = 0.35,
     max_tries: int = 100,
     episode_seed: Optional[int] = None,
+    max_separation: float = 2.0,
 ) -> Tuple[Optional[np.ndarray], Optional[float]]:
     import numpy as np
     import habitat_sim
@@ -103,122 +95,133 @@ def randomize_agent_after_reset(
         },
     )
 
-    def sample_point():
+    result = _spawn_within_separation(
+        env=env,
+        sim=sim,
+        pf=pf,
+        spath=spath,
+        agent_index=agent_index,
+        anchor_position=np.asarray(s_anchor.position, dtype=np.float32),
+        y_anchor=y_anchor,
+        max_separation=float(max_separation),
+        same_floor_eps=same_floor_eps,
+        max_tries=max(int(max_tries), 1),
+    )
+    _set_seeded_heading(sim, agent_index, episode_seed)
+    return result
+
+
+def _set_seeded_heading(sim, agent_index: int, seed: Optional[int]) -> None:
+    """Draw the spawned agent's yaw from the spawn seed.
+
+    Without this the heading is whatever habitat-sim drew at env.reset(), which
+    depends on earlier episodes in the shard rather than on the episode itself.
+    """
+    if seed is None:
+        return
+    from habitat_sim.utils.common import quat_from_angle_axis
+
+    yaw = float(np.random.default_rng(int(seed)).uniform(0.0, 2.0 * np.pi))
+    state = sim.get_agent_state(agent_index)
+    state.rotation = quat_from_angle_axis(yaw, np.array([0.0, 1.0, 0.0]))
+    sim.get_agent(agent_index).set_state(state, True)
+    logging.info(f"[spawn-heading] agent{agent_index} yaw={np.degrees(yaw):.1f}deg seed={int(seed)}")
+
+
+def _spawn_within_separation(
+    *,
+    env,
+    sim,
+    pf,
+    spath,
+    agent_index: int,
+    anchor_position: np.ndarray,
+    y_anchor: float,
+    max_separation: float,
+    same_floor_eps: float,
+    max_tries: int,
+) -> Tuple[Optional[np.ndarray], Optional[float]]:
+
+    def sample_near():
+        if hasattr(pf, "get_random_navigable_point_near"):
+            try:
+                p = pf.get_random_navigable_point_near(
+                    circle_center=anchor_position, radius=max_separation, max_tries=100
+                )
+                p = np.asarray(p, dtype=np.float32)
+                if p.shape == (3,) and np.all(np.isfinite(p)):
+                    return p
+            except Exception:
+                pass
         if hasattr(pf, "get_random_navigable_point"):
-            return pf.get_random_navigable_point()
-        return sim.sample_navigable_point()
-
-    def far_from_all_agents(p: np.ndarray, min_euclidean_req: float) -> bool:
-        for i in range(num_agents):
-            if i == agent_index:
-                continue
-            pos_i = np.asarray(sim.get_agent_state(i).position, dtype=np.float32)
-            if float(np.linalg.norm(p - pos_i)) < float(min_euclidean_req):
-                return False
-        return True
-
-    tiers = []
-    for geo_req, euc_req in (
-        (float(min_geodesic), float(min_euclidean)),
-        (7.0, 7.0),
-        (5.0, 5.0),
-        (3.0, 3.0),
-    ):
-        tier = (geo_req, euc_req)
-        if geo_req > 0 and euc_req > 0 and tier not in tiers:
-            tiers.append(tier)
+            return np.asarray(pf.get_random_navigable_point(), dtype=np.float32)
+        return np.asarray(sim.sample_navigable_point(), dtype=np.float32)
 
     best_p: Optional[np.ndarray] = None
-    best_d = -1.0
-    best_euc = -1.0
+    best_d = float("inf")
+    best_euc = float("inf")
 
-    for geo_req, euc_req in tiers:
-        for _ in range(max_tries):
-            p = np.asarray(sample_point(), dtype=np.float32)
+    for _ in range(max_tries):
+        p = sample_near()
+        if abs(float(p[1]) - y_anchor) > same_floor_eps:
+            continue
+        if hasattr(pf, "is_navigable") and not pf.is_navigable(p):
+            continue
+        spath.requested_end = p
+        if not pf.find_path(spath):
+            continue
+        d = float(spath.geodesic_distance)
+        euclid = float(np.linalg.norm(p - anchor_position))
+        if d < best_d:
+            best_p, best_d, best_euc = p, d, euclid
+        if d <= max_separation:
+            break
 
-            if abs(float(p[1]) - y_anchor) > same_floor_eps:
-                continue
-            if hasattr(pf, "is_navigable") and not pf.is_navigable(p):
-                continue
-
-            euclid = float(np.linalg.norm(p - np.asarray(s_anchor.position, dtype=np.float32)))
-            if not far_from_all_agents(p, euc_req):
-                continue
-
-            spath.requested_end = p
-            if not pf.find_path(spath):
-                continue
-
-            d = float(spath.geodesic_distance)
-            if d > best_d:
-                best_p, best_d, best_euc = p, d, euclid
-
-            if d >= geo_req and euclid >= euc_req:
-                state = sim.get_agent_state(agent_index)
-                state.position = p
-                sim.get_agent(agent_index).set_state(state, True)
-                setattr(
-                    env,
-                    "_last_spawn_randomization",
-                    {
-                        "used_tier": (geo_req, euc_req),
-                        "used_relaxed_best": False,
-                        "same_location": False,
-                        "geodesic": d,
-                        "euclidean": euclid,
-                    },
-                )
-                logging.info(
-                    f"agent{agent_index} randomized to {p.tolist()} (geo={d:.2f}m, euclid={euclid:.2f}m, tier=({geo_req:.1f},{euc_req:.1f}))"
-                )
-                print(
-                    f"[spawn] agent{agent_index} -> pos={p.tolist()}  geodesic={d:.2f}m  euclid={euclid:.2f}m  tier=({geo_req:.1f},{euc_req:.1f})"
-                )
-                return p, d
-
-    if best_p is not None:
+    if best_p is None:
         state = sim.get_agent_state(agent_index)
-        state.position = best_p
+        state.position = anchor_position.copy()
         sim.get_agent(agent_index).set_state(state, True)
-        achieved_euclid = float(
-            np.linalg.norm(best_p - np.asarray(s_anchor.position, dtype=np.float32))
-        )
         setattr(
             env,
             "_last_spawn_randomization",
             {
-                "used_tier": None,
+                "used_tier": ("max_separation", max_separation),
                 "used_relaxed_best": True,
-                "same_location": False,
-                "geodesic": best_d if best_d >= 0 else None,
-                "euclidean": achieved_euclid,
+                "same_location": True,
+                "geodesic": 0.0,
+                "euclidean": 0.0,
             },
         )
         logging.warning(
-            f"Relaxed spawn for agent{agent_index}: best geodesic {best_d:.2f}m "
-            f"(< {min_geodesic}m), euclid={achieved_euclid:.2f}m."
+            f"No reachable spawn within {max_separation:.2f}m for agent{agent_index}; "
+            "falling back to anchor start."
         )
-        print(
-            f"[spawn-relaxed] agent{agent_index} -> pos={best_p.tolist()}  geodesic={best_d:.2f}m  euclid={achieved_euclid:.2f}m"
-        )
-        return best_p, best_d
+        print(f"[spawn-same-location] agent{agent_index} -> pos={anchor_position.tolist()}")
+        return anchor_position.copy(), 0.0
 
+    within_cap = best_d <= max_separation
     state = sim.get_agent_state(agent_index)
-    state.position = np.asarray(s_anchor.position, dtype=np.float32)
+    state.position = best_p
     sim.get_agent(agent_index).set_state(state, True)
     setattr(
         env,
         "_last_spawn_randomization",
         {
-            "used_tier": None,
-            "used_relaxed_best": False,
-            "same_location": True,
-            "geodesic": 0.0,
-            "euclidean": 0.0,
+            "used_tier": ("max_separation", max_separation),
+            "used_relaxed_best": not within_cap,
+            "same_location": best_euc <= 0.25,
+            "geodesic": best_d,
+            "euclidean": best_euc,
         },
     )
-    logging.warning(
-        f"Failed to find separated spawn for agent{agent_index}; falling back to anchor start."
+    label = "spawn-capped" if within_cap else "spawn-capped-relaxed"
+    message = (
+        f"agent{agent_index} -> pos={best_p.tolist()}  geodesic={best_d:.2f}m  "
+        f"euclid={best_euc:.2f}m  cap={max_separation:.2f}m"
     )
-    print(f"[spawn-same-location] agent{agent_index} -> pos={np.asarray(s_anchor.position).tolist()}")
-    return np.asarray(s_anchor.position, dtype=np.float32), 0.0
+    if within_cap:
+        logging.info(f"[{label}] {message}")
+    else:
+        logging.warning(f"[{label}] closest reachable spawn exceeds the cap: {message}")
+    print(f"[{label}] {message}")
+    return best_p, best_d

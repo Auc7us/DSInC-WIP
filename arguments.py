@@ -1,4 +1,5 @@
 import argparse
+import math
 import torch
 
 
@@ -6,7 +7,6 @@ def get_args():
     parser = argparse.ArgumentParser(
         description='Multi-Agent-Semantic-Exploration')
 
-    # General Arguments
     parser.add_argument('--seed', type=int, default=1,
                         help='random seed (default: 1)')
     parser.add_argument('--auto_gpu_config', type=int, default=0)
@@ -18,7 +18,6 @@ def get_args():
     parser.add_argument("--sem_gpu_id", type=int, default=0,
                         help="""gpu id for semantic model,""")
 
-    # Logging, loading models, visualization
     parser.add_argument('--use_sam', action='store_true', default=False,
                         help='use rednet or sam')
     parser.add_argument('--yolo', type=str, default='yolov10',
@@ -45,7 +44,6 @@ def get_args():
     parser.add_argument('--print_images', type=int, default=1,
                         help='1: save visualization as images')
 
-    # Environment, dataset and episode specifications
     parser.add_argument('-efw', '--env_frame_width', type=int, default=640,
                         help='Frame width (default:640)')
     parser.add_argument('-efh', '--env_frame_height', type=int, default=480,
@@ -57,7 +55,7 @@ def get_args():
     parser.add_argument('-el', '--max_episode_length', type=int, default=500,
                         help="""Maximum episode length""")
     parser.add_argument("--task_config", type=str,
-                        default="tasks/multi_objectnav_hm3d_1agent.yaml",
+                        default="tasks/multi_objectnav_hm3d_2agent.yaml",
                         help="path to config yaml containing task information")
     parser.add_argument("--split", type=str, default="train",
                         help="dataset split (train | val | val_mini) ")
@@ -65,6 +63,9 @@ def get_args():
                         help="agent camera height in metres (default:0.88)")
     parser.add_argument('--hfov', type=float, default=79.0,
                         help="horizontal field of view in degrees (default:79)")
+    parser.add_argument('--pointnav_depth_hw', type=int, nargs=2, default=[224, 224],
+                        metavar=('H', 'W'),
+                        help="depth resolution fed to the PointNav net (default: 224 224)")
     parser.add_argument('--turn_angle', type=float, default=30,
                         help="Agent turn angle in degrees")
     parser.add_argument('--init_angle', type=float, default=0,
@@ -75,6 +76,9 @@ def get_args():
                         help="Maximum depth for depth sensor in meters")
     parser.add_argument('--success_dist', type=float, default=1.0,
                         help="success distance threshold in meters")
+    parser.add_argument('--goal_distance_axes', type=str, default='xy', choices=['xy', 'xz'],
+                        help="axes of Habitat [x, y_up, z] positions used for habitat_success goal distance. "
+                             "'xy' = legacy (x + height, ignores z); 'xz' = ground plane (intended)")
     parser.add_argument('--floor_thr', type=int, default=50,
                         help="floor threshold in cm")
     parser.add_argument('--min_d', type=float, default=1.5,
@@ -82,7 +86,6 @@ def get_args():
     parser.add_argument('--max_d', type=float, default=100.0,
                         help="max distance to goal during training in meters")
 
-    # Model Hyperparameters
     parser.add_argument('--agent', type=str, default="sem_exp")
     parser.add_argument('--num_global_steps', type=int, default=20,
                         help='number of forward steps in A2C (default: 5)')
@@ -93,7 +96,6 @@ def get_args():
     parser.add_argument('--sem_pred_prob_thr', type=float, default=0.9,
                         help="Semantic prediction confidence threshold")
 
-    # Mapping
     parser.add_argument('--global_downscaling', type=int, default=1)
     parser.add_argument('--vision_range', type=int, default=100)
     parser.add_argument('--map_resolution', type=int, default=5)
@@ -104,9 +106,8 @@ def get_args():
     parser.add_argument('--exp_pred_threshold', type=float, default=1.0)
     parser.add_argument('--collision_threshold', type=float, default=0.10)
 
-    # train_se_frontier
     parser.add_argument('--use_gtsem', type=int, default=0)
-    parser.add_argument('--num_agents', type=int, default=1)
+    parser.add_argument('--num_agents', type=int, default=2)
     parser.add_argument('--train_se_f', type=int, default=0)
     parser.add_argument('--load_se_edge', type=str, default="0",
                         help="""model path to load,
@@ -117,32 +118,84 @@ def get_args():
     parser.add_argument('--prompt_type', type=str, default="scoring", 
                         choices=['deterministic', 'scoring'])
     parser.add_argument('--tag_freq', type=int, default=0)
-    parser.add_argument('--random_sample', action='store_true', default=False) # overrides --start_episode
+    parser.add_argument('--random_sample', action='store_true', default=False)
     parser.add_argument('--episode_manifest', type=str, default="",
                         help='optional JSON manifest of exact (scene_id, episode_id) pairs to evaluate before sharding')
     parser.add_argument('--num_shards', type=int, default=1,
                         help='number of disjoint episode shards to split eval into')
     parser.add_argument('--shard_index', type=int, default=0,
                         help='0-based shard index for this eval process')
-    parser.add_argument('--no_comm', action='store_true', default=False,
-                        help='disable inter-robot communication/collaboration during eval')
+    parser.add_argument('--resume_episode_index', type=int, default=1,
+                        help='1-based local episode index within the post-manifest, post-shard episode list to resume from')
+    parser.add_argument('--comm_same_start_post_init_steps', type=int, default=15,
+                        help='completed policy steps after initialization before same-start feature exchange is enabled')
     parser.add_argument('--comm_fuse_window', type=int, default=8,
-                        help='number of consecutive fused observations to accumulate before sharing features')
+                        help='observations per window (legacy schedule counts only accepted fusion observations)')
+    parser.add_argument('--comm_schedule', choices=['legacy', 'fixed'], default='legacy',
+                        help='legacy reproduces prior runs; fixed follows Algorithm 1 observation windows')
+    parser.add_argument(
+        '--comm_fusion_mode',
+        choices=['legacy', 'cosine', 'mean', 'latest'],
+        default='legacy',
+        help=(
+            'temporal packet aggregation: cosine is gated fusion, mean averages '
+            'the window, and latest sends the final frame without fusion'
+        ),
+    )
+    parser.add_argument('--comm_descriptor', choices=['blip2', 'eigenplaces'], default='blip2',
+                        help='per-frame image descriptor shared/matched between agents '
+                             '(blip2 = BLIP-2 image features; eigenplaces = EigenPlaces ResNet50-512 VPR '
+                             'descriptor). The value map always uses the BLIP-2 text score.')
+    parser.add_argument('--comm_fusion_mu', type=float, default=None,
+                        help='cosine gate center, calibrated offline')
+    parser.add_argument('--comm_fusion_beta', type=float, default=None,
+                        help='cosine gate temperature beta_g, distinct from comm_novelty_beta')
+    parser.add_argument('--no_comm', action='store_true', default=False,
+                        help='disable all inter-robot communication: no descriptor delivery (100%% packet drop), '
+                             'no frontier coordination / novelty gate, no same-start frontier handoff')
+    parser.add_argument('--comm_packet_drop_prob', type=float, default=0.0,
+                        help='independent probability of dropping each outgoing communication packet')
+    parser.add_argument('--comm_redundancy_patience', type=int, default=5,
+                        help='legacy suppression patience; fixed mode rejects peer-redundant sends immediately')
+    parser.add_argument('--comm_embedding_log_dir', default='',
+                        help='optional directory for raw embedding windows used in offline fusion analysis')
+    parser.add_argument('--spawn_max_separation_m', type=float, default=2.0,
+                        help='cap agent 2 within this many geodesic metres of agent 1; 0 keeps the '
+                             'minimum-separation spawn (>=7m with relaxation tiers)')
+    parser.add_argument('--comm_frontier_coordination', choices=['on', 'off'], default='on',
+                        help='exchange intended frontiers and reassign when two robots pick the same region')
+    parser.add_argument('--comm_frontier_conflict_radius', type=float, default=2.0,
+                        help='metres within which two frontiers are treated as covering the same region')
+    parser.add_argument('--comm_frontier_cost_weight', type=float, default=0.1,
+                        help='frontier utility penalty per metre of travel cost')
+    parser.add_argument('--comm_frontier_coverage_weight', type=float, default=0.5,
+                        help='weight on expected new coverage relative to target evidence in frontier utility')
+    parser.add_argument('--comm_frontier_claim_ttl', type=int, default=5,
+                        help='steps a robot\'s published frontier claim stays visible to peers')
+    parser.add_argument('--comm_novelty_gate', choices=['on', 'off'], default='on',
+                        help='hold peer novelty suppression until independent exploration is demonstrated')
+    parser.add_argument('--comm_independence_progress_m', type=float, default=1.5,
+                        help='metres of progress toward a distinct frontier assignment before suppression activates')
+    parser.add_argument('--comm_independence_views', type=int, default=5,
+                        help='observations that revealed new area under a distinct assignment before suppression activates')
+    parser.add_argument('--log_grid_overlap', action='store_true',
+                        help='log world-aligned two-robot explored-grid overlap every observation step')
+    parser.add_argument('--grid_overlap_cell_size', type=float, default=0.1,
+                        help='shared world X/Z grid resolution in meters for overlap logging')
     parser.add_argument('--comm_novelty_threshold', type=float, default=0.85,
                         help='peer-feature cosine similarity threshold above which a view is treated as non-novel')
+    parser.add_argument('--comm_novelty_beta', type=float, default=0.003,
+                        help='sigmoid sharpness for peer-feature novelty suppression')
     
-    # Camera, image
     parser.add_argument('--tsdf_grid_size', type=float, default=0.1)
     parser.add_argument('--margin_w_ratio', type=float, default=0.25)
     parser.add_argument('--margin_h_ratio', type=float, default=0.6)
 
-    # Navigation setup
     parser.add_argument('--init_clearance', type=float, default=0.5)
     parser.add_argument('--max_step_room_size_ratio', type=int, default=3)
     parser.add_argument('--black_pixel_ratio', type=float, default=0.5)
     parser.add_argument('--min_random_init_steps', type=int, default=2)
 
-    # VLM setup
     parser.add_argument('--base_url', type=str, default="http://127.0.0.1:31511")
     parser.add_argument('--hf_token', type=bool, default=None)
     parser.add_argument('--save_obs', type=bool, default=True)
@@ -155,7 +208,6 @@ def get_args():
     parser.add_argument('--gsv_F', type=float, default=3.0)
     
 
-    # Visual prompt
     parser.add_argument("--cluster_threshold", type=float, default=1.0, help="Cluster threshold.")
     parser.add_argument("--num_prompt_points", type=int, default=3, help="Number of prompt points.")
     parser.add_argument("--num_max_unoccupied", type=int, default=300, help="Maximum number of unoccupied points.")
@@ -166,7 +218,6 @@ def get_args():
     parser.add_argument("--min_num_prompt_points", type=int, default=1, help="Minimum number of prompt points.")
     parser.add_argument("--circle_radius", type=int, default=18, help="Circle radius for visualization.")
 
-    # Semantic Map Planner
     parser.add_argument("--dist_T", type=int, default=10)
     parser.add_argument("--unexplored_T", type=float, default=0.2)
     parser.add_argument("--unoccupied_T", type=float, default=2.0)
@@ -184,7 +235,6 @@ def get_args():
     parser.add_argument("--max_unoccupied_check_frontier", type=int, default=1)
 
                                 
-    # for sem exp
     parser.add_argument('--lr', type=float, default=2.5e-5,
                         help='learning rate (default: 2.5e-5)')
     parser.add_argument('--global_hidden_size', type=int, default=256,
@@ -221,8 +271,42 @@ def get_args():
     parser.add_argument('--load', type=str, default="0",
                     help="""model path to load,
                             0 to not reload (default: 0)""")
-    # parse arguments
     args = parser.parse_args()
+    if not 0 <= args.seed < 2**32:
+        parser.error('seed must be in [0, 2**32)')
+    if not math.isfinite(args.grid_overlap_cell_size) or args.grid_overlap_cell_size <= 0:
+        parser.error('grid overlap cell size must be positive and finite')
+    if args.comm_fuse_window < 1 or args.comm_redundancy_patience < 1:
+        parser.error('communication window and redundancy patience must be positive')
+    if args.comm_same_start_post_init_steps < 0:
+        parser.error('same-start post-initialization communication delay must be nonnegative')
+    if not math.isfinite(args.spawn_max_separation_m) or args.spawn_max_separation_m <= 0:
+        parser.error('spawn separation cap must be positive and finite')
+    if not math.isfinite(args.comm_frontier_conflict_radius) or args.comm_frontier_conflict_radius <= 0:
+        parser.error('frontier conflict radius must be positive and finite')
+    if not math.isfinite(args.comm_frontier_cost_weight) or args.comm_frontier_cost_weight < 0:
+        parser.error('frontier cost weight must be nonnegative and finite')
+    if not math.isfinite(args.comm_frontier_coverage_weight) or args.comm_frontier_coverage_weight < 0:
+        parser.error('frontier coverage weight must be nonnegative and finite')
+    if args.comm_frontier_claim_ttl < 1:
+        parser.error('frontier claim TTL must be positive')
+    if not math.isfinite(args.comm_independence_progress_m) or args.comm_independence_progress_m < 0:
+        parser.error('independence progress threshold must be nonnegative and finite')
+    if args.comm_independence_views < 0:
+        parser.error('independence view count must be nonnegative')
+    if args.comm_fusion_mode == 'cosine' and (
+        args.comm_fusion_mu is None or args.comm_fusion_beta is None
+        or not math.isfinite(args.comm_fusion_mu) or not math.isfinite(args.comm_fusion_beta)
+        or args.comm_fusion_beta <= 0
+    ):
+        parser.error('cosine fusion requires finite --comm_fusion_mu and positive --comm_fusion_beta')
+    if args.comm_fusion_mode in ('mean', 'latest') and args.comm_schedule != 'fixed':
+        parser.error('mean and latest communication aggregation require --comm_schedule fixed')
+    if (
+        not math.isfinite(args.comm_packet_drop_prob)
+        or not 0.0 <= args.comm_packet_drop_prob <= 1.0
+    ):
+        parser.error('communication packet drop probability must be in [0, 1]')
 
     args.cuda = not args.no_cuda and torch.cuda.is_available()
 

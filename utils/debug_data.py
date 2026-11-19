@@ -70,7 +70,7 @@ def get_scene_and_episode(env):
     return getattr(ep, "scene_id", "unknown_scene"), str(getattr(ep, "episode_id", "unknown_ep"))
 
 def normalize_rgb(arr):
-    if hasattr(arr, "detach"):  # torch.Tensor
+    if hasattr(arr, "detach"):
         arr = arr.detach().cpu().numpy()
     arr = np.asarray(arr)
     if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
